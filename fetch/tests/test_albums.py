@@ -637,8 +637,10 @@ def test_complete_import_crash_keeps_the_release_for_a_retry(roots) -> None:
     """An exception in the import moves the job back and leaves the record grabbed (#261)."""
     complete_root, inbox, quarantine = roots
     state = grabbed_state()
+    folders = []
 
     def crash(folder):
+        folders.append(folder)
         raise ValueError("No closing quotation")
 
     status = albums.complete(
@@ -656,13 +658,16 @@ def test_complete_import_crash_keeps_the_release_for_a_retry(roots) -> None:
     # The next tick's recovery imports it, counting items from the first try.
     since = []
     status = albums.complete(
-        state, albums.Completion("nzo1", True, "album/Artist-Album-FLAC"), lambda folder: None,
+        state, albums.Completion("nzo1", True, "album/Artist-Album-FLAC"), folders.append,
         claim=_claim_all, add_source=lambda *a: None, retire=_no_retire,
         tag_ids=lambda pl, tracks, start, count, key: since.append(start),
         complete_root=complete_root, inbox_root=inbox, quarantine_root=quarantine,
     )
     assert status == albums.IMPORTED
     assert since == [first_start] and "import_started" not in record
+    # The same inbox folder (homelab#2665): the items a crashed beet import stored still name
+    # its files, and beets replaces an item at an imported file's path.
+    assert folders == [inbox / "later" / "Artist-Album-FLAC"] * 2
 
 
 def test_complete_missing_job_dir_grabs_again_without_an_attempt(roots, caplog) -> None:
