@@ -1,5 +1,6 @@
 """Tests for pipeline.music_pipeline — pure helpers and listener methods."""
 
+import os
 from unittest.mock import MagicMock, patch
 
 from beets import importer as beets_importer
@@ -1476,6 +1477,112 @@ def test_two_equal_titles_retitled_by_their_match_keep_their_own_identity(monkey
         task.set_choice(task.candidates[0])
 
     assert _import_two_equal_titles(monkeypatch, tmp_path, choose, matched="Home (2011 Remaster)") == TWO_HOMES
+
+
+# ---------------------------------------------------------------------------
+# A retry over the items a crashed album import left behind (homelab#2665)
+# ---------------------------------------------------------------------------
+
+VIBING_JOB = "Artist-Album-24BIT-48KHZ-WEB-FLAC-2025"
+VIBING = f"/root/Music/inbox/usenet/vibing/{VIBING_JOB}"
+
+
+def test_a_retry_takes_over_the_items_a_crashed_album_import_left_in_the_inbox(monkeypatch, tmp_path) -> None:
+    """homelab#2665: beets stores a singleton at ``task.add``, before convert and the move.  A
+    ``beet import`` that died there (another task's commit hit ``database is locked``) left
+    FLAC items at the job's inbox paths with no ``album_record``, and ``[RETRY]`` moved the
+    job back to the complete dir.  The lost-trigger recovery moves it to the same inbox
+    folder and imports it again (``fetch/tests/test_albums.py``): the duplicate check imports
+    each file beside its leftover (both ``via=usenet``, ``[BOTH]``), beets replaces the item
+    at the file's path, and the release claims every new item.  Nothing stays in the inbox,
+    and no lossless item is left for ``MusicLibraryLosslessItems`` to count."""
+    import time
+
+    from beets import metadata_plugins
+    from beets import plugins as beets_plugins
+    from beets.autotag.hooks import TrackInfo
+    from beets.importer import stages
+    from beets.importer.tasks import SingletonImportTask
+    from beets.library import Library
+
+    from music_scan import music_pipeline, release
+
+    plugin = [_make_plugin()]  # one per beet process: a crash loses it
+
+    def stored(lib, item):
+        # convert and the move, which the crashed process never reached
+        item.path = f"/root/Music/library/Artist/Album/{item.title}.m4a".encode()
+        item["format"] = "AAC"
+        plugin[0].tag_source_on_stored(lib=lib, item=item)
+
+    listeners = {"import_task_created": lambda **kw: plugin[0].tag_source_on_created(**kw),
+                 "import_task_apply": lambda **kw: plugin[0].restore_file_title(**kw),
+                 "import_task_choice": lambda **kw: plugin[0].handle_duplicates(**kw),
+                 "item_imported": stored}
+
+    def send(event, **kwargs):
+        listener = listeners.get(event)
+        result = listener(**kwargs) if listener else None
+        return [] if result is None else [result]
+
+    monkeypatch.setattr(beets_plugins, "send", send)
+    monkeypatch.setattr(music_pipeline.events, "record", lambda *a, **k: None)
+    monkeypatch.setattr(metadata_plugins, "tracks_for_ids", lambda *a, **k: iter([]))
+    monkeypatch.setattr(metadata_plugins, "item_candidates", lambda item, artist, title: iter([TrackInfo(
+        title=title, artist=artist, track_id=f"mb-{title}", length=200.0, data_source="MusicBrainz")]))
+
+    lib = Library(str(tmp_path / "library.db"), str(tmp_path / "library"))
+    off = MagicMock()
+    off.get.return_value = False
+    session = MagicMock(lib=lib, want_resume=False, config={"incremental": False, "copy": off, "delete": off, "move": off})
+    titles = ["One", "Two", "Three"]
+
+    def beet_import(count: int, crash: bool) -> list[str]:
+        """One ``beet import`` of the job's first *count* files, as beets' user_query runs each
+        task; *crash*: the process dies once beets stored them.  Returns the skipped files."""
+        plugin[0] = _make_plugin()
+        tasks = []
+        for n, title in enumerate(titles[:count], 1):
+            item = _file(f"{VIBING}/{n:02d} - {title}.flac", title, track=n, artist="Artist", length=200.0,
+                         format="FLAC")
+            tasks += SingletonImportTask(None, item).handle_created(session)
+        skipped = []
+        for task in tasks:
+            task.lookup_candidates([])
+            task.set_choice(task.candidates[0])
+            send("import_task_choice", session=session, task=task)
+            if task.skip:
+                skipped.append(task.item.title)
+                continue
+            stages._apply_choice(session, task)
+        if not crash:
+            for task in tasks:
+                task.finalize(session)
+        return skipped
+
+    since = time.time()  # the record's import_started, which the retry keeps
+    beet_import(2, crash=True)  # the third task's commit failed: rolled back, never stored
+    left = sorted((i.title, i.format, os.path.dirname(os.fsdecode(i.path)), i.get("via"), i.get("usenet_job"),
+                   i.get("album_record")) for i in lib.items())
+
+    skipped = beet_import(3, crash=False)
+    claimed = release.claim(list(lib.items()), "vibing", since, "42", f"guid@{int(since)}", VIBING_JOB)
+
+    items = sorted(lib.items(), key=lambda i: i.title)
+    assert {
+        "left by the crash": left,
+        "skipped by the retry": skipped,
+        "items": [(i.title, i.format, os.fsdecode(i.path)) for i in items],
+        "claimed": sorted(i.id for i in claimed),
+        "tags": {(i.get("via"), i.get("sources"), i.get("usenet_job"), i.get("album_record")) for i in items},
+    } == {
+        "left by the crash": [("One", "FLAC", VIBING, "usenet", VIBING_JOB, None),
+                              ("Two", "FLAC", VIBING, "usenet", VIBING_JOB, None)],
+        "skipped by the retry": [],
+        "items": [(t, "AAC", f"/root/Music/library/Artist/Album/{t}.m4a") for t in sorted(titles)],
+        "claimed": sorted(i.id for i in items),
+        "tags": {("usenet", "vibing", VIBING_JOB, "42")},
+    }
 
 
 # ---------------------------------------------------------------------------
