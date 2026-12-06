@@ -53,10 +53,17 @@ def _consent(client_id: str, client_secret: str, out: Path) -> dict:
 
 
 def main(argv: list[str] | None = None) -> None:
-    default_out = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "music-spotify" / "token.json"
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    # Never a shared /tmp: another user could have planted the directory or a symlink in it.
+    default_out = Path(runtime) / "music-spotify" / "token.json" if runtime else None
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--out", type=Path, default=default_out, help=f"token file (default {default_out})")
+    parser.add_argument(
+        "--out", type=Path, default=default_out,
+        help="token file, in a directory only you can write (default $XDG_RUNTIME_DIR/music-spotify/token.json)",
+    )
     args = parser.parse_args(argv)
+    if args.out is None:
+        sys.exit("XDG_RUNTIME_DIR is not set: pass --out in a directory only you can write")
 
     client_id = os.environ.get("SPOTIFY_CLIENT_ID")
     client_secret = os.environ.get("SPOTIFY_CLIENT_SECRET")

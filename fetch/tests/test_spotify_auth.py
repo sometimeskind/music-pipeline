@@ -92,6 +92,25 @@ def test_token_file_round_trip_is_private(tmp_path) -> None:
     assert not list(path.parent.glob(".*.tmp"))
 
 
+def test_token_is_never_written_through_a_planted_symlink(tmp_path) -> None:
+    path = tmp_path / "a" / "token.json"
+    path.parent.mkdir(mode=0o700)
+    target = tmp_path / "elsewhere"
+    (path.parent / ".token.json.tmp").symlink_to(target)
+    TokenFile(path).save_token_to_cache(_token())
+    assert not target.exists()
+    assert _mode(path) == 0o600
+
+
+def test_token_is_refused_in_a_directory_others_can_write(tmp_path) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    with pytest.raises(PermissionError, match="refusing to write a token"):
+        TokenFile(shared / "token.json").save_token_to_cache(_token())
+    assert not (shared / "token.json").exists()
+
+
 def test_unreadable_token_file_reads_as_no_token(tmp_path, caplog) -> None:
     path = tmp_path / "token.json"
     path.write_text("{not json")

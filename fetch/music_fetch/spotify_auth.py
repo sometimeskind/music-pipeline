@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import os
+import stat
 from pathlib import Path
 
 from spotipy.cache_handler import CacheHandler
@@ -73,16 +74,29 @@ def token_seed() -> Path:
 
 
 def write_private(path: Path, data: bytes) -> None:
-    """Write ``data`` to ``path`` as 0600, atomically (a reader never sees half a token)."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_name(f".{path.name}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    """Write ``data`` to ``path`` as 0600, atomically (a reader never sees half a token).
+
+    The parent must be a directory of this user's that no one else can write: in one that
+    others can, a planted symlink or file would take the token. The temporary file is
+    created exclusively and never through a symlink.
+    """
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    st = parent.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise PermissionError(
+            f"refusing to write a token into {parent}: it must be a directory owned by uid "
+            f"{os.getuid()} that group and others can't write"
+        )
+    tmp = parent / f".{path.name}.tmp"
+    tmp.unlink(missing_ok=True)  # a leftover from a crash; unlink never follows a symlink
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         with os.fdopen(fd, "wb") as fh:
+            os.fchmod(fh.fileno(), 0o600)  # whatever the umask
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp, 0o600)  # O_CREAT's mode doesn't apply to a tmp file left by a crash
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
