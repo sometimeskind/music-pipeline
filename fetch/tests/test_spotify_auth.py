@@ -102,13 +102,35 @@ def test_token_is_never_written_through_a_planted_symlink(tmp_path) -> None:
     assert _mode(path) == 0o600
 
 
-def test_token_is_refused_in_a_directory_others_can_write(tmp_path) -> None:
+def test_own_directory_others_can_write_is_tightened(tmp_path, caplog) -> None:
+    """kubelet creates a missing subPath directory with its volume root's mode, which is
+    world-writable on OpenEBS hostpath (homelab#2361): ours, so it is tightened, not refused."""
     shared = tmp_path / "shared"
     shared.mkdir()
     shared.chmod(0o777)
+    TokenFile(shared / "token.json").save_token_to_cache(_token())
+    assert _mode(shared) == 0o700
+    assert _mode(shared / "token.json") == 0o600
+    assert "tightened" in caplog.text
+
+
+def test_token_is_refused_in_another_users_directory(tmp_path, monkeypatch) -> None:
+    theirs = tmp_path / "theirs"
+    theirs.mkdir(mode=0o700)
+    monkeypatch.setattr(spotify_auth.os, "getuid", lambda: theirs.stat().st_uid + 1)
     with pytest.raises(PermissionError, match="refusing to write a token"):
-        TokenFile(shared / "token.json").save_token_to_cache(_token())
-    assert not (shared / "token.json").exists()
+        TokenFile(theirs / "token.json").save_token_to_cache(_token())
+    assert not (theirs / "token.json").exists()
+
+
+def test_token_is_refused_through_a_symlinked_directory(tmp_path) -> None:
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    with pytest.raises(PermissionError, match="not a directory"):
+        TokenFile(link / "token.json").save_token_to_cache(_token())
+    assert not (real / "token.json").exists()
 
 
 def test_unreadable_token_file_reads_as_no_token(tmp_path, caplog) -> None:
@@ -249,3 +271,18 @@ def test_user_mode_swaps_the_auth_manager_and_seeds(monkeypatch, pushes) -> None
     assert isinstance(client.auth_manager, UserAuth)
     assert spotify_auth.token_file().exists()
     assert client._auth_headers() == {"Authorization": "Bearer at-1"}
+
+
+def test_user_mode_seed_failure_reports_and_fails(monkeypatch, pushes) -> None:
+    """A token that can't be seeded fails the call as an auth failure, so the metric (and
+    MusicSpotifyAuthFailed) says so; a bare OSError would only fail the flow run."""
+    monkeypatch.setenv("SPOTIFY_AUTH", "user")
+    _write(spotify_auth.token_seed(), _token())
+    monkeypatch.setattr(spotify_auth, "write_private", _raise_permission)
+    with pytest.raises(SpotifyAuthFailed, match="cannot seed"):
+        spotify_auth.install(_spotdl_client())
+    assert pushes and "music_spotify_auth_failed" in pushes[-1][0] and pushes[-1][0].rstrip().endswith(" 1")
+
+
+def _raise_permission(path, data):
+    raise PermissionError(f"refusing to write a token into {path.parent}")
