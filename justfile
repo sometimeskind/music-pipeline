@@ -14,6 +14,15 @@ test-mcp:
 build-mcp:
     docker build --target prod -t music-mcp:local mcp/
 
+# Consent to the Spotify user token (homelab#2361), on the workstation: prints the consent URL,
+# waits on the loopback redirect and writes the token 0600 to $XDG_RUNTIME_DIR (tmpfs), never
+# printing it. Runs from .venv, not a container, so the file is yours and the redirect reaches it.
+# Seal it per homelab's docs/media/runbook-spotify-reconsent.md, then delete it.
+spotify-consent:
+    [ -d .venv ] || python3 -m venv .venv
+    .venv/bin/pip install -q 'spotipy>=2.26,<3' requests
+    op run --env-file .env.tpl -- env PYTHONPATH=fetch .venv/bin/python -u -m music_fetch.spotify_consent
+
 # Build the unified service image
 build:
     docker build -f service/Dockerfile -t music-pipeline:local .

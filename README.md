@@ -283,6 +283,7 @@ A `justfile` lives in the repo root. Run these from the repo directory.
 | `just clear-failures` / `just clear-failures-k8s` | Empty the spotdl backoff (`music-state clear-backoff --apply`), locally or in the k8s pod: every backed-off track is retried at the next run |
 | `just test-mcp` | The MCP adapter's tests, including its contract test against the real pipeline API |
 | `just build-mcp` | Build the MCP adapter image |
+| `just spotify-consent` | On the workstation, from `.venv`: consent to the Spotify user token (`SPOTIFY_AUTH=user`) in the browser, through the loopback redirect `http://127.0.0.1:8888/callback`; writes it 0600 to `$XDG_RUNTIME_DIR/music-spotify/token.json` and never prints it. Seal it per homelab's `docs/media/runbook-spotify-reconsent.md` |
 
 ---
 
@@ -351,6 +352,7 @@ All three ConfigMaps should be mounted `readOnly: true`.
 | `music-pipeline-spotify` | `client-secret` | `SPOTIFY_CLIENT_SECRET` | Spotify Developer app client secret |
 | `music-pipeline-api` | `bearer-token` | `API_BEARER_TOKEN` | Bearer token for the HTTP API |
 | `music-pipeline-cookies` | `cookies.txt` | _(file mount)_ | YouTube Premium cookies — expires; re-export from browser |
+| `music-pipeline-spotify-token` | `token.json` | _(file mount, `SPOTIFY_TOKEN_SEED`)_ | The Spotify user token's seed, from `just spotify-consent` (homelab#2361). Only with `SPOTIFY_AUTH=user` |
 
 Mount `cookies.txt` at `/root/.config/spotdl/cookies.txt` read-only. Update by patching the Secret; the next pod restart picks it up.
 
@@ -360,6 +362,9 @@ Mount `cookies.txt` at `/root/.config/spotdl/cookies.txt` read-only. Update by p
 |---|---|---|---|
 | `SPOTIFY_CLIENT_ID` | Secret | — | Required |
 | `SPOTIFY_CLIENT_SECRET` | Secret | — | Required |
+| `SPOTIFY_AUTH` | Plain value | `app` | The grant every Spotify call uses (homelab#2361, `music_fetch.spotify_auth`): `app` (client credentials, read-only) or `user` (the app owner's token with the four playlist scopes, which the two-way sync's writes need). Every read moves with it. Under `user` a missing, under-scoped or revoked token fails the call rather than prompting, and pushes `music_spotify_auth_failed 1` (job `music_spotify_auth`); the next good token pushes 0. Any other value stops the service at start |
+| `SPOTIFY_TOKEN_FILE` | Plain value | `/root/.local/state/music-pipeline/spotify/token.json` | The live user token (0600), refreshed in place: on `pipeline-state`, never in the database |
+| `SPOTIFY_TOKEN_SEED` | Plain value | `/secrets/spotify-token/token.json` | The sealed seed. Copied to `SPOTIFY_TOKEN_FILE` at the first Spotify call of a process when the live file is missing or the seed changed since the last copy (its hash is kept beside the live file), and each flow run is its own process, so a resealed token reaches the next flow run once the Secret's volume updates, with no restart. Processes refresh the live file concurrently (atomic replace); Spotify doesn't rotate the refresh token, so no refresh can invalidate another's |
 | `API_BEARER_TOKEN` | Secret | — | Required |
 | `MCP_API_TOKEN` | Secret | unset | Bearer token for `/mcp-api/*` only, the Music MCP adapter's routes (homelab#2412, contract in `service/MCP_API.md`). Unset = those routes are closed |
 | `MCP_INLINE_SECONDS` | Plain value | `20` | How long an `/mcp-api/run/*` call waits for its job before returning its `job_id` |
