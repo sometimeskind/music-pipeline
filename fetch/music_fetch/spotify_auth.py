@@ -77,17 +77,34 @@ def write_private(path: Path, data: bytes) -> None:
     """Write ``data`` to ``path`` as 0600, atomically (a reader never sees half a token).
 
     The parent must be a directory of this user's that no one else can write: in one that
-    others can, a planted symlink or file would take the token. The temporary file is
-    created exclusively and never through a symlink.
+    others can, a planted symlink or file would take the token. One of ours that others can
+    write is tightened to 0700 first: kubelet creates a missing subPath directory with its
+    volume root's mode, world-writable on OpenEBS hostpath (homelab#2361). One owned by
+    another user is refused. The temporary file is created exclusively and never through a
+    symlink.
     """
     parent = path.parent
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    st = parent.lstat()
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
-        raise PermissionError(
-            f"refusing to write a token into {parent}: it must be a directory owned by uid "
-            f"{os.getuid()} that group and others can't write"
-        )
+    try:
+        # O_NOFOLLOW: the directory checked is the one tightened, never a symlink's target.
+        dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise PermissionError(f"refusing to write a token into {parent}: not a directory") from exc
+    try:
+        st = os.fstat(dir_fd)
+        if st.st_uid != os.getuid():
+            raise PermissionError(
+                f"refusing to write a token into {parent}: it is owned by uid {st.st_uid}, "
+                f"not {os.getuid()}"
+            )
+        if st.st_mode & 0o022:
+            os.fchmod(dir_fd, 0o700)
+            logger.warning(
+                "[SPOTIFY] tightened %s from %o to 700: others could write it",
+                parent, stat.S_IMODE(st.st_mode),
+            )
+    finally:
+        os.close(dir_fd)
     tmp = parent / f".{path.name}.tmp"
     tmp.unlink(missing_ok=True)  # a leftover from a crash; unlink never follows a symlink
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -214,7 +231,13 @@ def install(client) -> None:
         _report(False)
         return
     path = token_file()
-    seed(path)
+    try:
+        seed(path)
+    except OSError as exc:
+        _report(True)
+        raise SpotifyAuthFailed(
+            f"cannot seed the Spotify user token file {path}: {exc}"
+        ) from exc
     client.auth_manager = UserAuth(
         os.environ["SPOTIFY_CLIENT_ID"], os.environ["SPOTIFY_CLIENT_SECRET"], path
     )
