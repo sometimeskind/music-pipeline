@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Mapping
 
-from music_fetch import events, overrides, spotify_limit, state
+from music_fetch import events, overrides, spotify_auth, spotify_limit, state
 from music_fetch.names import SPOTDL_NAME_BYTES, truncate_utf8
 
 logger = logging.getLogger(__name__)
@@ -352,9 +352,11 @@ def _make_spotdl(settings: dict):
         # 1.3 GB for one night's playlist reads, each page read only once (homelab#2658).
         no_cache=True,
     )
-    # Every Spotify reader goes through this client: fail fast on a long 429 (#195).
     from spotdl.utils.spotify import SpotifyClient  # noqa: PLC0415
 
+    # Every Spotify reader goes through this client: the grant SPOTIFY_AUTH picks
+    # (homelab#2361), and fail fast on a long 429 (#195).
+    spotify_auth.install(SpotifyClient._instance)
     spotify_limit.install(SpotifyClient._instance)
     return _spotdl_instance
 

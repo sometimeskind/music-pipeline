@@ -179,6 +179,13 @@ def main() -> None:
     if os.environ.get("MUSIC_LOCKS_HELD"):
         logger.error("MUSIC_LOCKS_HELD must not be set in the service's environment")
         sys.exit(1)
+    from music_fetch import spotify_auth
+
+    try:
+        spotify_auth.mode()
+    except ValueError as exc:
+        logger.error("%s", exc)
+        sys.exit(1)
 
     from prefect import serve as prefect_serve
 
