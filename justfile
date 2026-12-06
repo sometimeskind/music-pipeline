@@ -18,10 +18,13 @@ build-mcp:
 # waits on the loopback redirect and writes the token 0600 to $XDG_RUNTIME_DIR (tmpfs), never
 # printing it. Runs from .venv, not a container, so the file is yours and the redirect reaches it.
 # Seal it per homelab's docs/media/runbook-spotify-reconsent.md, then delete it.
+# --no-masking: op run would print the client ID inside the consent URL as
+# <concealed by 1Password>, and Spotify refuses the cut URL ("response_type must be code").
+# The script prints neither the client secret nor the token.
 spotify-consent:
     [ -d .venv ] || python3 -m venv .venv
     .venv/bin/pip install -q 'spotipy>=2.26,<3' requests
-    op run --env-file .env.tpl -- env PYTHONPATH=fetch .venv/bin/python -u -m music_fetch.spotify_consent
+    op run --no-masking --env-file .env.tpl -- env PYTHONPATH=fetch .venv/bin/python -u -m music_fetch.spotify_consent
 
 # Build the unified service image
 build:
