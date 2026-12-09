@@ -125,6 +125,21 @@ def _series(body):
     return [line for line in body.splitlines() if not line.startswith("#")]
 
 
+def _bind(name, navidrome_id, st="bound"):
+    """Bind *name* as phase 4's cutover will (nothing in the code binds yet)."""
+    with state.session() as conn:
+        conn.execute("INSERT INTO playlist_sync (playlist, snapshot_at, navidrome_id, state, bound_at) "
+                     "VALUES (%s, NULL, %s, %s, CASE WHEN %s = 'bound' THEN now() END) "
+                     "ON CONFLICT (playlist) DO UPDATE SET navidrome_id = EXCLUDED.navidrome_id, "
+                     "state = EXCLUDED.state, bound_at = EXCLUDED.bound_at",
+                     (name, navidrome_id, st, st))
+
+
+def _api_pls(pid, name, owner="u"):
+    """A playlist the sync created over Subsonic: no path, sync off."""
+    return {"id": pid, "name": name, "path": "", "sync": False, "updatedAt": LATER, "ownerName": owner}
+
+
 # --- pure parts -----------------------------------------------------------------------------
 
 
@@ -177,6 +192,35 @@ def test_snapshot_state_round_trip():
         state.drop_snapshots(conn, ["pl"])
         assert conn.execute("SELECT count(*) FROM playlist_sync_snapshot").fetchone()[0] == 0
     assert _snapshots() == {"empty": []}
+
+
+def test_a_dropped_snapshot_keeps_a_binding_and_reads_as_none():
+    """A bound playlist that leaves the coverage keeps its row and binding and loses
+    only its snapshot, which then reads as none, not as empty (migration 26)."""
+    _seed("pl", [(1, "s1")])
+    _seed("other", [(2, "s2")])
+    _bind("pl", "api1")
+    _seed("pl", [(1, "s1")])  # the binding's snapshot, as the cutover retakes it
+    with state.session() as conn:
+        assert state.load_bindings(conn) == {"pl": state.Binding("api1", "bound", mock.ANY)}
+        state.drop_snapshots(conn, ["pl", "other"])
+        assert conn.execute("SELECT count(*) FROM playlist_sync_snapshot").fetchone()[0] == 0
+        assert list(state.load_bindings(conn)) == ["pl"]
+    assert _snapshots() == {}
+    _seed("pl", [])
+    assert _snapshots() == {"pl": []}
+    with state.session() as conn:
+        assert state.load_bindings(conn)["pl"].navidrome_id == "api1"
+
+
+def test_a_bound_row_needs_its_playlist_and_stamp():
+    with state.session() as conn, pytest.raises(Exception, match="playlist_sync_bound_check"):
+        conn.execute("INSERT INTO playlist_sync (playlist, state, bound_at) VALUES ('pl', 'bound', now())")
+    with state.session() as conn, pytest.raises(Exception, match="state_check"):
+        conn.execute("INSERT INTO playlist_sync (playlist, state) VALUES ('pl', 'done')")
+    _bind("pl", None, "cutting")
+    with state.session() as conn:
+        assert state.load_bindings(conn) == {"pl": state.Binding(None, "cutting", None)}
 
 
 # --- the inputs -----------------------------------------------------------------------------
@@ -379,6 +423,55 @@ def test_a_snapshot_of_a_playlist_that_left_the_sync_is_dropped(env, monkeypatch
     assert sorted(_snapshots()) == ["other", "pl"]
     assert "[SYNC] frozen: snapshot dropped, the playlist left the sync (flagged nosync)" in caplog.text
     assert "[SYNC] removed: snapshot dropped, the playlist left the sync (not in playlists.conf)" in caplog.text
+
+
+def test_a_bound_playlist_is_read_by_its_id_not_its_m3u(env, caplog):
+    """Sync off and no .m3u path, beside a stale import of pl.m3u with a newer
+    file: the bound playlist is compared all the same, and the import isn't read."""
+    _bind("pl", "api1")
+    env.list_playlists.return_value = [_pls("imp", "pl", updated="2000-01-01T00:00:00Z"), _api_pls("api1", "pl")]
+    env.tracks["api1"] = env.tracks.pop("imp")[:2]
+    with caplog.at_level(logging.INFO, logger="music_scan.playlist_sync_cycle"):
+        assert cycle.run(_free) == "ok"
+    env.playlist_tracks.assert_called_once_with(URL, HEADERS, "api1")
+    assert _snapshots() == {"pl": [(1, "s1"), (2, "s2")]}
+    assert "[SYNC-DRY] pl: snapshot taken: 2 of the view's 3 item(s), navidrome 2" in caplog.text
+    assert 'playlist="pl",reason=' not in env.pushed["music_playlist_sync_ok"]
+
+
+def test_a_bound_playlist_gone_from_navidrome_is_skipped_and_never_recreated(env, caplog):
+    _bind("pl", "api1")
+    with caplog.at_level(logging.INFO, logger="music_scan.playlist_sync_cycle"):
+        assert cycle.run(_free) == "ok"
+    env.playlist_tracks.assert_not_called()
+    assert 'music_playlist_sync_skipped{playlist="pl",reason="bound_playlist_missing"} 1' in env.pushed[
+        "music_playlist_sync_ok"]
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors == ["[SYNC] pl: its bound Navidrome playlist api1 is gone; skipped, and never re-created"]
+    with state.session() as conn:
+        assert state.load_bindings(conn)["pl"].navidrome_id == "api1"
+
+
+def test_a_playlist_whose_cutover_is_running_is_skipped(env):
+    _bind("pl", None, "cutting")
+    assert cycle.run(_free) == "ok"
+    env.playlist_tracks.assert_not_called()
+    assert 'music_playlist_sync_skipped{playlist="pl",reason="cutting"} 1' in env.pushed["music_playlist_sync_ok"]
+    assert _snapshots() == {}
+
+
+def test_a_bound_playlist_that_left_the_sync_keeps_its_binding(env, caplog):
+    for name in ("frozen", "removed"):
+        _seed(name, [(1, "s1")])
+        _bind(name, f"api-{name}")
+    with caplog.at_level(logging.INFO, logger="music_scan.playlist_sync_cycle"):
+        assert cycle.run(_free) == "ok"
+        assert cycle.run(_free) == "ok"
+    assert "frozen" not in _snapshots() and "removed" not in _snapshots()
+    with state.session() as conn:
+        assert sorted(state.load_bindings(conn)) == ["frozen", "removed"]
+    assert caplog.text.count("[SYNC] frozen: snapshot dropped, binding kept, the playlist left the sync "
+                             "(flagged nosync)") == 1
 
 
 def test_a_missing_store_is_the_no_store_would_trip(env, caplog):

@@ -528,9 +528,17 @@ def regen_playlists(metrics: ScanMetrics | None = None) -> dict[str, int]:
     ``later.m3u`` is the Later queue's available albums (homelab#2478,
     :func:`later_view`); a playlist store named ``later`` is not read for it.  When the queue can't be read,
     ``later.m3u`` keeps its last content.
+
+    A playlist the two-way sync has bound (homelab#2361, phase 4: any
+    :class:`state.Binding`, cutting or bound) has its view computed as any other,
+    so the empty-slot count and document stay right, but no ``.m3u`` written and no
+    count: its Navidrome playlist is the sync's, and a written ``.m3u`` would be
+    imported beside it.
     """
     PLAYLISTS.mkdir(parents=True, exist_ok=True)
     names = store.names()
+    with state.session() as conn:
+        bound = set(state.load_bindings(conn))
 
     counts: dict[str, int] = {}
     empty: dict[str, int] = {}
@@ -560,7 +568,8 @@ def regen_playlists(metrics: ScanMetrics | None = None) -> dict[str, int]:
             except Exception:
                 logger.error("Playlist store failed for %s — its .m3u is left as it was", name, exc_info=True)
                 continue
-            counts[name] = _write_m3u(name, paths)
+            if name not in bound:
+                counts[name] = _write_m3u(name, paths)
             empty[name] = playlists.empty_slots(slots)
             missing[name] = [f"{s.entry.artist} — {s.entry.name}" for s in slots if s.item is None]
         if queue is not None and (queue or (PLAYLISTS / f"{later_queue.PLAYLIST}.m3u").exists()):

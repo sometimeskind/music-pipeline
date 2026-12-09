@@ -323,6 +323,31 @@ def test_regen_playlists_regenerates_every_store(tmp_path: Path) -> None:
         "../library/Bravo.m4a", "../library/Alpha.m4a"]
 
 
+@pytest.mark.parametrize("binding", ["cutting", "bound"])
+def test_regen_playlists_writes_no_m3u_for_a_bound_playlist(tmp_path: Path, binding: str) -> None:
+    """The two-way sync's playlist is Navidrome's (homelab#2361, phase 4): its view
+    is still computed, for the empty slots, but its .m3u is neither written nor counted."""
+    from music_fetch import state
+    from music_scan.metrics import ScanMetrics
+
+    lib_root = tmp_path / "library"
+    _write_store("one", [("Alpha", "Art")])
+    _write_store("two", [("Bravo", "Art"), ("Missing", "Art")])
+    with state.session() as conn:
+        conn.execute("INSERT INTO playlist_sync (playlist, navidrome_id, state, bound_at) VALUES "
+                     "('two', 'api2', %s, CASE WHEN %s = 'bound' THEN now() END)", (binding, binding))
+    items = [_make_mock_item("Alpha", "Art", lib_root / "Alpha.m4a", spotify_ids=_sid("Alpha")),
+             _make_mock_item("Bravo", "Art", lib_root / "Bravo.m4a", spotify_ids=_sid("Bravo"))]
+    metrics = ScanMetrics()
+
+    counts, playlists_dir, _ = _run_regen(tmp_path, items, metrics)
+
+    assert counts == {"one": 1}
+    assert (playlists_dir / "one.m3u").exists()
+    assert not (playlists_dir / "two.m3u").exists()
+    assert metrics.slots_empty == {"one": 0, "two": 1}
+
+
 # ---------------------------------------------------------------------------
 # _snapshot_inbox, _name_words, _check_import_names
 # ---------------------------------------------------------------------------

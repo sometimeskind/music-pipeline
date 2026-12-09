@@ -1,0 +1,38 @@
+[
+  {
+    "id": "0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e",
+    "libraryId": 1,
+    "libraryPath": "/music",
+    "libraryName": "Music Library",
+    "folderId": "f1",
+    "path": "library/Artist One/Album One/01 First Song.opus",
+    "title": "First Song",
+    "artist": "Artist One",
+    "album": "Album One",
+    "missing": false
+  },
+  {
+    "id": "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+    "libraryId": 1,
+    "libraryPath": "/music",
+    "libraryName": "Music Library",
+    "folderId": "f1",
+    "path": "library/Artist One/Album One/01 First Song.opus.old",
+    "title": "First Song",
+    "artist": "Artist One",
+    "album": "Album One",
+    "missing": false
+  },
+  {
+    "id": "8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e",
+    "libraryId": 1,
+    "libraryPath": "/music",
+    "libraryName": "Music Library",
+    "folderId": "f2",
+    "path": "library/artist one/Album One/01 First Song.opus",
+    "title": "First Song",
+    "artist": "Artist One",
+    "album": "Album One",
+    "missing": false
+  }
+]
