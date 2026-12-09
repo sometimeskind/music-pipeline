@@ -1796,6 +1796,71 @@ def test_a_wrong_import_marks_nothing(roots) -> None:
     assert albums.resolve.REGROUP not in state.albums["a0"] and "release_files" not in state.albums["a0"]
 
 
+# Album 862 (homelab#2691, from homelab#2662): the '70s best-of took the '60s comp, another release group.
+SEVENTIES = "28f58ae8-cec7-38c7-a8a6-f6a54fb35afb"
+SIXTIES = "5c77802f-b553-30f8-baa8-754743e52e46"
+
+
+def aretha(requested: bool) -> State:
+    state = grabbed_state()
+    state.albums["a0"].update(release_group=SEVENTIES, unresolved=None)
+    if requested:
+        state.albums["a0"].update(origin="request", requested=True)
+    return state
+
+
+def test_a_request_refuses_a_release_of_another_release_group(roots, caplog, recorded) -> None:
+    """An album request names the record's release group, so a release whose files
+    are another is the wrong album: refused as [WRONG], its items retired, and
+    blocklisted as a wrong release, whatever its titles hold."""
+    state = aretha(requested=True)
+    retired = []
+    with caplog.at_level("INFO", logger="music_fetch.albums"):
+        status, _, _ = run_complete(state, albums.Completion("nzo1", True, "album/Artist-Album-FLAC"), roots,
+                                    retired=retired, identity=_identity(SIXTIES))
+    record = state.albums["a0"]
+    assert status == albums.WANTED and record["blocklist"] == ["r1"] and record["attempts"] == 1
+    assert [(k, d.split("@")[0]) for k, d in retired] == [(None, "r1")]  # the release's own items go
+    assert record["release_group"] == SEVENTIES and "release_files" not in record
+    assert albums.resolve.REGROUP not in record
+    assert [k for k, _, _ in recorded] == ["import_wrong", "failure"]
+    wrong, failure = recorded
+    assert wrong[2]["data"]["files_group"] == SIXTIES and wrong[2]["release_group"] == SEVENTIES
+    assert blocklist.kind({"reason": failure[2]["data"]["reason"]}) == blocklist.WRONG_RELEASE
+    assert "[WRONG]" in caplog.text and SIXTIES in caplog.text
+
+
+def test_a_request_imports_a_release_of_its_own_release_group(roots, recorded) -> None:
+    state = aretha(requested=True)
+    status, _, _ = run_complete(state, albums.Completion("nzo1", True, "album/Artist-Album-FLAC"), roots,
+                                identity=_identity(SEVENTIES))
+    assert status == albums.IMPORTED and [k for k, _, _ in recorded] == ["import_done"]
+
+
+def test_a_release_of_another_release_group_imports_flagged(roots, caplog, recorded) -> None:
+    """No album request holds the record: the release imports, and is flagged as
+    naming another release group (a warning and an import_other_group event); the
+    resolve pass judges the record's group again."""
+    state = aretha(requested=False)
+    with caplog.at_level("INFO", logger="music_fetch.albums"):
+        status, _, _ = run_complete(state, albums.Completion("nzo1", True, "album/Artist-Album-FLAC"), roots,
+                                    identity=_identity(SIXTIES))
+    record = state.albums["a0"]
+    assert status == albums.IMPORTED and record[albums.resolve.REGROUP] is True
+    assert [k for k, _, _ in recorded] == ["import_other_group", "import_done"]
+    kind, message, kw = recorded[0]
+    assert kw["data"]["files_group"] == SIXTIES and kw["release_group"] == SEVENTIES
+    assert message.startswith("[GROUP] ")
+    assert any(r.levelname == "WARNING" and "[GROUP]" in r.getMessage() for r in caplog.records)
+
+
+def test_an_import_without_a_release_group_is_not_flagged(roots, recorded) -> None:
+    state = aretha(requested=True)
+    status, _, _ = run_complete(state, albums.Completion("nzo1", True, "album/Artist-Album-FLAC"), roots,
+                                identity={"mb_albumid": "mb1", "album": "Album", "missing": 0})
+    assert status == albums.IMPORTED and [k for k, _, _ in recorded] == ["import_done"]
+
+
 def test_another_album_fails_the_title_check(roots, caplog) -> None:
     state = ready_to_die()
     retired = []
