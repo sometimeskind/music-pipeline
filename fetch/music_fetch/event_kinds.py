@@ -60,8 +60,14 @@ KINDS: dict[str, Kind] = {
     "import_done": Kind(ALBUM, "[DONE]: an album imported; an incomplete copy kept as the album says why.  "
                                "found of total: its wanted titles the release holds, since homelab#2662.",
                         (*_RECORD, "why", "reposts", "missing", "lacking", "kept", "found", "total", *_JUDGED)),
-    "import_wrong": Kind(ALBUM, "[WRONG]: a download that is not the album asked for.",
-                         (*_RECORD, "release", "guid", "found", "items", "total", *_JUDGED)),
+    "import_wrong": Kind(ALBUM, "[WRONG]: a download that is not the album asked for; data.files_group is the "
+                                "release group its files identify as, when an album request's record refused it "
+                                "for that (homelab#2691).",
+                         (*_RECORD, "release", "guid", "found", "items", "total", "files_group", *_JUDGED)),
+    "import_other_group": Kind(ALBUM, "[GROUP]: an album imported whose files identify as another release group "
+                                      "(data.files_group) than its record's, which no album request holds "
+                                      "(homelab#2691): kept, and the resolve pass judges the record's group again.",
+                               (*_RECORD, "release", "guid", "files_group", *_JUDGED)),
     "import_incomplete": Kind(ALBUM, "[INCOMPLETE]: a download lacking tracks of its release.",
                               (*_RECORD, "release", "guid", "missing", "lacking", "kept", "same_gap", *_JUDGED)),
     "import_lost": Kind(ALBUM, "[LOST]: a completed job whose directory is gone.", (*_RECORD, "path")),
