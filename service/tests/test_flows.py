@@ -974,6 +974,8 @@ def test_scan_reports_navidrome_failure_reason():
 
 
 def test_scan_reports_a_musicbrainz_outage():
+    """The outage is pushed as the scan's failure reason, but the scan returns:
+    the next scan imports what it left (homelab#3335)."""
     from music_scan.scan import MusicBrainzUnavailable
     from music_service.flows import _run_scan_tasks
     pushed: list = []
@@ -986,8 +988,7 @@ def test_scan_reports_a_musicbrainz_outage():
          patch("music_scan.metrics.ScanMetrics.push", autospec=True, side_effect=pushed.append):
         _scan_mocks(mock_scan, mock_ingest)
         mock_scan.run_inbox_import.side_effect = MusicBrainzUnavailable("503", [("A", "B")])
-        with pytest.raises(MusicBrainzUnavailable):
-            _run_scan_tasks()
+        _run_scan_tasks()
 
     (m,) = pushed
     assert not m.success and m.failure_reason == "musicbrainz_unavailable"
@@ -1124,10 +1125,60 @@ def test_an_outage_scan_in_direct_mode_schedules_nothing(tmp_path, scan_deployme
          patch("music_scan.metrics.ScanMetrics.push"):
         _scan_mocks(mock_scan, mock_ingest)
         mock_scan.run_inbox_import.side_effect = MusicBrainzUnavailable("503")
-        with pytest.raises(MusicBrainzUnavailable):
-            flows._run_scan_tasks()
+        flows._run_scan_tasks()
     retry.assert_not_called()
     mock_scan.inbox_audio_count.assert_not_called()
+
+
+def _outage_flow(run_flow: str, *, navidrome=None) -> tuple:
+    """Run the flow *run_flow* names (``scan_flow`` or ``fetch_and_scan_flow``)
+    with beets meeting a MusicBrainz outage and *navidrome* the rescan's side
+    effect.  Returns the flow run's final state, the music_scan pushes and the
+    outage retry's mock."""
+    from music_scan.scan import MusicBrainzUnavailable
+    from music_service import flows
+
+    pushed: list = []
+    with patch("music_service.flows.ingest") as mock_ingest, \
+         patch("music_service.flows.scan") as mock_scan, \
+         patch("music_service.flows.concurrency"), \
+         patch("music_service.flows._retry_outage_scan") as retry, \
+         patch("music_fetch.state.check"), \
+         patch("music_scan.library.MusicLibrary"), \
+         patch("music_scan.process.run_beet_update"), \
+         patch("music_scan.navidrome.trigger_scan", side_effect=navidrome), \
+         patch("music_scan.metrics.ScanMetrics.push", autospec=True, side_effect=pushed.append):
+        _scan_mocks(mock_scan, mock_ingest)
+        mock_ingest.preflight.return_value = None
+        mock_ingest.reconcile_playlists.return_value = []
+        mock_scan.sync_hooks.return_value = nullcontext({})
+        mock_scan.run_inbox_import.side_effect = MusicBrainzUnavailable("503", [("A", "B")])
+        state = getattr(flows, run_flow)(return_state=True)
+    return state, pushed, retry
+
+
+@pytest.mark.parametrize("run_flow", ["scan_flow", "fetch_and_scan_flow"])
+def test_an_outage_only_scan_ends_its_flow_run_completed(run_flow):
+    """homelab#3335: a MusicBrainz outage is upstream's, and the files it left
+    stay in the inbox for the retry (#508), so the music-scan or music-fetch
+    run that met it ends Completed rather than Failed and paging
+    PrefectDeploymentFailing.  The push still names the outage, and the retry
+    is still scheduled."""
+    state, (m,), retry = _outage_flow(run_flow)
+    assert state.is_completed(), state
+    assert not m.success and m.failure_reason == "musicbrainz_unavailable"
+    retry.assert_called_once_with()
+
+
+@pytest.mark.parametrize("run_flow", ["scan_flow", "fetch_and_scan_flow"])
+def test_an_outage_scan_whose_later_step_failed_still_fails_its_flow_run(run_flow):
+    """homelab#3335: only the outage itself ends Completed; a step after the
+    import that fails (the Navidrome rescan) still fails the run, and the
+    files the outage left still get their retry."""
+    state, (m,), retry = _outage_flow(run_flow, navidrome=RuntimeError("down"))
+    assert state.is_failed(), state
+    assert m.failure_reason == "navidrome_trigger_failed"
+    retry.assert_called_once_with()
 
 
 def test_the_outage_retry_waits_longer_than_a_busy_scans():
