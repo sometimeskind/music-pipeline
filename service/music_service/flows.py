@@ -428,7 +428,11 @@ def _run_scan_tasks() -> None:
     ``quarantine-leftovers`` and the as-is pass: the files beets didn't reach
     stay in the inbox for the next scan.  A MusicBrainz outage (#264) skips the
     quarantine only, and the rest of the scan runs for what did import; the
-    scan then schedules that next scan (:func:`_retry_outage_scan`, #508)."""
+    scan then schedules that next scan (:func:`_retry_outage_scan`, #508).
+    An outage alone ends the scan without raising (homelab#3335), so its flow
+    run is Completed: the push names the outage and the retry imports what it
+    left, so a Failed run only paged on what the pipeline absorbs.  A later
+    step that fails still raises."""
     metrics = ScanMetrics()
     start = time.monotonic()
     outage: MusicBrainzUnavailable | None = None
@@ -457,9 +461,6 @@ def _run_scan_tasks() -> None:
         except Exception:
             metrics.failure_reason = "navidrome_trigger_failed"
             raise
-        if outage is not None:
-            metrics.failure_reason = "musicbrainz_unavailable"
-            raise outage
     except Exception:
         metrics.success = False
         if not metrics.failure_reason:
@@ -475,6 +476,12 @@ def _run_scan_tasks() -> None:
         metrics.success = False
         metrics.failure_reason = INTERRUPTED
         raise
+    else:
+        if outage is not None:
+            # Pushed as a failed scan with its reason, but not raised (homelab#3335).
+            metrics.success = False
+            metrics.failure_reason = "musicbrainz_unavailable"
+            _retry_outage_scan()
     finally:
         metrics.duration_seconds = int(time.monotonic() - start)
         metrics.lossless_items = scan.count_lossless_items()
