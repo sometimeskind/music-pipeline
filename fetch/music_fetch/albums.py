@@ -1932,6 +1932,13 @@ def not_tracks(record: dict, claimed: list[Claimed]) -> str | None:
     return f"{blocklist.NOT_TRACKS}{why}" if why else None
 
 
+def other_group(record: dict, identity: dict | None) -> str | None:
+    """The release group the import's files identify as (*identity*'s ``mb``), when
+    the record is keyed to another one (homelab#2691), else None."""
+    group = ((identity or {}).get("mb") or {}).get("mb_releasegroupid") or None
+    return group if group and record.get("release_group") and group != record["release_group"] else None
+
+
 def _counts(copy: dict) -> dict:
     """A kept copy's ``found`` and ``total`` (:func:`titles_found`) for its ``import_done``
     event; a copy kept before homelab#2662 has none."""
@@ -2000,6 +2007,11 @@ def complete(
       release, every copy of it;
     - a release naming under half of the album's Spotify titles is another
       album (``[WRONG]``): its items are retired, and it is blocklisted;
+    - so is a release whose files *identify* as another release group than
+      the record's, when an album request holds the record (homelab#2691):
+      the request names the record's group.  For any other record such a
+      release goes on below, flagged (``[GROUP]``, an ``import_other_group``
+      event), and the resolve pass judges the record's group again;
     - a release missing tracks of its own MusicBrainz release is an incomplete
       copy (``[INCOMPLETE]``): blocklisted, and the next release of the same
       edition is grabbed.  The most complete copy stays in the library; once a
@@ -2127,6 +2139,7 @@ def complete(
         claimed = claim(first, started, key, this, job_name)
         titles = [c.title for c in claimed]
         found, total = titles_found(record, titles)
+        files = other_group(record, identity)
         if gave_up:
             reason = gave_up
         elif not titles:
@@ -2140,6 +2153,13 @@ def complete(
             # Not the album's release group: identity is the other album's.
             _event("import_wrong", key, record, f"[WRONG] {label}: {job_name} is {reason}", release=title,
                    guid=guid, found=found, total=total, items=len(titles), **judged)
+        elif files and record.get("requested"):
+            # An album request names the record's release group: files of another are another album (homelab#2691).
+            reason = f"{blocklist.ANOTHER_ALBUM}its files are release group {files}, the request's is " \
+                     f"{record['release_group']}"
+            logger.warning("[WRONG] %s: %s is %s", label, job_name, reason)
+            _event("import_wrong", key, record, f"[WRONG] {label}: {job_name} is {reason}", release=title,
+                   guid=guid, found=found, total=total, items=len(titles), files_group=files, **judged)
         else:
             imported = titles
         if imported is None and titles:
@@ -2153,6 +2173,13 @@ def complete(
                 record["release_files"] = identity
                 if record.get("release_group"):
                     record[resolve.REGROUP] = True  # the next pass judges its group again (homelab#2691)
+                if files:
+                    # No request names the record's group: kept, and flagged (homelab#2691).
+                    message = (f"[GROUP] {label}: {title}'s files are release group {files}, not the record's "
+                               f"{record['release_group']}; kept, the resolve pass judges its release group again")
+                    logger.warning(message)
+                    _event("import_other_group", key, record, message, release=title, guid=guid,
+                           files_group=files, **judged)
             else:
                 record.pop("release_files", None)
             note = f"; {total - found} of Spotify's {total} titles not in this release" if found < total else ""
