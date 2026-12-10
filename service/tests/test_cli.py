@@ -40,8 +40,8 @@ def test_startup_scan_runs_after_resume_and_the_watcher_before_serve(monkeypatch
     album import is parked back (#344) and the watcher runs, and before serve() blocks.
     homelab#2763: an interrupted as-is pass's staged files go back to quarantine
     first, before the API or the watcher can start a scan.  #513: the runs the
-    last pod died with go to Crashed before the startup scan, for every
-    deployment serve() runs."""
+    last pod died with go to Cancelled (homelab#3770) before the startup scan,
+    for every deployment serve() runs."""
     from unittest.mock import MagicMock, patch
 
     from music_service import cli
@@ -62,7 +62,7 @@ def test_startup_scan_runs_after_resume_and_the_watcher_before_serve(monkeypatch
          patch.object(cli, "make_api_server"), \
          patch.object(cli, "_start_file_watcher", side_effect=step("watcher")), \
          patch("music_service.prefect_client.ensure_concurrency_limits"), \
-         patch.object(cli, "crash_orphaned_runs", side_effect=lambda d: cleaned.extend(d) or step("orphans")()), \
+         patch.object(cli, "cancel_orphaned_runs", side_effect=lambda d: cleaned.extend(d) or step("orphans")()), \
          patch.object(cli, "schedule_startup_scan", side_effect=step("startup-scan")), \
          patch("prefect.serve", side_effect=lambda *d: served.extend(d) or step("serve")()):
         cli.main()

@@ -712,7 +712,7 @@ def _state(run) -> str:
 
 
 def _served(*flow_names):
-    """What ``cli.main`` hands ``crash_orphaned_runs``: ``serve()``'s deployments."""
+    """What ``cli.main`` hands ``cancel_orphaned_runs``: ``serve()``'s deployments."""
     from types import SimpleNamespace
 
     return [SimpleNamespace(flow_name=name, name=name) for name in flow_names]
@@ -721,13 +721,13 @@ def _served(*flow_names):
 SERVED = ("music-fetch", "music-scan", "music-albums", "music-playlist-sync", "music-album-import")
 
 
-def _crash_orphans(deployments):
+def _cancel_orphans(deployments):
     """The service's start-up step, against the test server; returns (count, prefect_client logger)."""
     from music_service import cli, prefect_client
 
     with patch.object(prefect_client, "_has_server", return_value=True), \
          patch.object(prefect_client, "logger") as logger:
-        count = cli.crash_orphaned_runs(deployments)
+        count = cli.cancel_orphaned_runs(deployments)
     return count, logger
 
 
@@ -751,7 +751,7 @@ def test_startup_cancels_the_running_and_pending_runs_of_the_served_deployments(
     other_running = _run(other, Running())  # another service's flow on the same server
 
     # music-fetch and music-playlist-sync have no deployment on the test server: a first start.
-    count, logger = _crash_orphans(_served(*SERVED))
+    count, logger = _cancel_orphans(_served(*SERVED))
 
     cancelled = [scan_running, scan_pending, albums_running, *imports_running]
     assert count == len(cancelled)
@@ -770,7 +770,7 @@ def test_the_cancelled_state_names_the_restart(scan_deployment, monkeypatch):
 
     monkeypatch.setenv("HOSTNAME", "music-pipeline-7c9d-x2v4q")
     run = _run(scan_deployment, Running())
-    _crash_orphans(_served("music-scan"))
+    _cancel_orphans(_served("music-scan"))
     with get_client(sync_client=True) as client:
         state = client.read_flow_run(run.id).state
     assert state.message == ("The music-pipeline service restarted (pod music-pipeline-7c9d-x2v4q) while this run "
@@ -786,7 +786,7 @@ def test_after_the_startup_cleanup_a_scan_trigger_is_no_longer_pending(scan_depl
     _run(scan_deployment, Running())
     with patch.object(prefect_client, "_has_server", return_value=True):
         assert prefect_client.pending_state(prefect_client.SCAN_DEPLOYMENT) == "RUNNING"
-        _crash_orphans(_served("music-scan"))
+        _cancel_orphans(_served("music-scan"))
         assert prefect_client.pending_state(prefect_client.SCAN_DEPLOYMENT) is None
 
 
@@ -799,7 +799,7 @@ def test_startup_cleanup_with_the_prefect_server_unreachable_only_logs(scan_depl
 
     run = _run(scan_deployment, Running())
     with temporary_settings({PREFECT_API_URL: "http://127.0.0.1:9/api"}), patch.object(cli, "logger") as logger:
-        count, _ = _crash_orphans(_served(*SERVED))
+        count, _ = _cancel_orphans(_served(*SERVED))
     assert count == 0
     assert _state(run) == "RUNNING"
     (warning,) = _logged(logger.warning)
@@ -810,9 +810,9 @@ def test_startup_cleanup_in_direct_mode_does_nothing():
     from music_service import cli, prefect_client
 
     with patch.object(prefect_client, "_has_server", return_value=False), \
-         patch.object(prefect_client, "crash_orphaned_runs") as crash:
-        assert cli.crash_orphaned_runs(_served(*SERVED)) == 0
-    crash.assert_not_called()
+         patch.object(prefect_client, "cancel_orphaned_runs") as cancel:
+        assert cli.cancel_orphaned_runs(_served(*SERVED)) == 0
+    cancel.assert_not_called()
 
 
 def test_a_scan_running_past_the_bound_no_longer_counts_as_pending(scan_deployment, monkeypatch):

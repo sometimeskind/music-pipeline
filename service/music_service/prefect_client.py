@@ -172,28 +172,31 @@ def schedule_scan_retry(delay: int = SCAN_RETRY_SECONDS) -> bool:
     return schedule_scan(delay, idempotency_key=f"scan-retry-{int(time.time()) // delay}")
 
 
-# How many runs one read of :func:`crash_orphaned_runs` takes: the first
+# How many runs one read of :func:`cancel_orphaned_runs` takes: the first
 # restart after #513 finds some 145.
 _ORPHAN_PAGE = 200
 
 
-def crash_orphaned_runs(deployment_names: list[str], message: str) -> list[tuple[str, str]]:
+def cancel_orphaned_runs(deployment_names: list[str], message: str) -> list[tuple[str, str]]:
     """Set every RUNNING or PENDING run of *deployment_names* (``flow/deployment``)
-    to Crashed with *message* (#513).  For the service's start, before ``serve()``:
+    to Cancelled with *message* (#513).  For the service's start, before ``serve()``:
     the pod is these deployments' only runner, so such a run died with the last
-    pod, and Prefect would show it RUNNING for ever.  A deployment the server
-    doesn't know yet (a first start) has no runs.  Returns ``(flow, run id)`` for
-    each run set to Crashed, and logs each as ``[ORPHAN] <flow> <run id> →
-    Crashed``.  Needs a Prefect server, and raises when it can't be reached."""
+    pod, and Prefect would show it RUNNING for ever.  Cancelled, not Crashed
+    (homelab#3770): a restart (a rollout, a node reboot) is no flow fault, and
+    Crashed runs count toward PrefectDeploymentFailing like Failed ones.  A
+    deployment the server doesn't know yet (a first start) has no runs.  Returns
+    ``(flow, run id)`` for each run set to Cancelled, and logs each as
+    ``[ORPHAN] <flow> <run id> → Cancelled``.  Needs a Prefect server, and
+    raises when it can't be reached."""
     from prefect import get_client  # noqa: PLC0415
     from prefect.client.schemas.filters import (  # noqa: PLC0415
         FlowRunFilter, FlowRunFilterDeploymentId, FlowRunFilterState, FlowRunFilterStateType)
     from prefect.client.schemas.objects import StateType  # noqa: PLC0415
     from prefect.client.schemas.responses import SetStateStatus  # noqa: PLC0415
     from prefect.exceptions import ObjectNotFound  # noqa: PLC0415
-    from prefect.states import Crashed  # noqa: PLC0415
+    from prefect.states import Cancelled  # noqa: PLC0415
 
-    crashed: list[tuple[str, str]] = []
+    cancelled: list[tuple[str, str]] = []
     with get_client(sync_client=True) as client:
         flows: dict = {}
         for name in deployment_names:
@@ -202,7 +205,7 @@ def crash_orphaned_runs(deployment_names: list[str], message: str) -> list[tuple
             except ObjectNotFound:
                 continue
         if not flows:
-            return crashed
+            return cancelled
         flow_filter = FlowRunFilter(
             deployment_id=FlowRunFilterDeploymentId(any_=list(flows)),
             state=FlowRunFilterState(type=FlowRunFilterStateType(any_=[StateType.RUNNING, StateType.PENDING])),
@@ -215,20 +218,20 @@ def crash_orphaned_runs(deployment_names: list[str], message: str) -> list[tuple
             if len(page) < _ORPHAN_PAGE:
                 break
         for run in orphans:
-            result = client.set_flow_run_state(run.id, Crashed(message=message))
+            result = client.set_flow_run_state(run.id, Cancelled(message=message))
             if result.status == SetStateStatus.ACCEPT:
-                crashed.append((flows[run.deployment_id], str(run.id)))
-                logger.info("[ORPHAN] %s %s → Crashed", flows[run.deployment_id], run.id)
+                cancelled.append((flows[run.deployment_id], str(run.id)))
+                logger.info("[ORPHAN] %s %s → Cancelled", flows[run.deployment_id], run.id)
             else:
-                logger.warning("[ORPHAN] %s %s: Prefect refused Crashed (%s)",
+                logger.warning("[ORPHAN] %s %s: Prefect refused Cancelled (%s)",
                                flows[run.deployment_id], run.id, result.status.value)
-    return crashed
+    return cancelled
 
 
 _album_tick_lock = threading.Lock()
 
 # A RUNNING run older than this doesn't count as pending (#513): its runner died
-# without the restart that :func:`crash_orphaned_runs` cleans up after.  Far
+# without the restart that :func:`cancel_orphaned_runs` cleans up after.  Far
 # above any real run ``pending_state`` is asked about: the longest scan in 30
 # days took 84 min, plus its 30-min wait for the pipeline slot
 # (``flows.SCAN_WAIT_SECONDS``); an album tick waits 20 min at most.

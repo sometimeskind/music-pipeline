@@ -86,8 +86,9 @@ def schedule_startup_scan() -> None:
         logger.info("Startup: %s file(s) waiting in the inbox; a scan is already waiting to run", count)
 
 
-def crash_orphaned_runs(deployments) -> int:
-    """Set the runs a restart killed to Crashed (#513), before ``serve()`` starts.
+def cancel_orphaned_runs(deployments) -> int:
+    """Set the runs a restart killed to Cancelled (#513, homelab#3770), before
+    ``serve()`` starts.
 
     *deployments* are what ``serve()`` runs in this process.  The pod is their
     only runner (one replica, ``Recreate``), and nothing here starts a run
@@ -96,7 +97,9 @@ def crash_orphaned_runs(deployments) -> int:
     it counted as a pending run for ever and the MCP's triggers did nothing.
     Without a Prefect server (direct mode) it does nothing.  Never raises: a
     server that can't be reached is logged and the service starts anyway.
-    Returns how many runs it set to Crashed."""
+    Cancelled, not Crashed: a restart is no flow fault, and Crashed runs page
+    PrefectDeploymentFailing; an unhealthy pod pages through its container
+    alerts.  Returns how many runs it set to Cancelled."""
     from music_service import prefect_client
 
     if not prefect_client._has_server():
@@ -105,12 +108,12 @@ def crash_orphaned_runs(deployments) -> int:
     pod = os.environ.get("HOSTNAME") or "?"
     message = f"The music-pipeline service restarted (pod {pod}) while this run was in progress (#513)"
     try:
-        crashed = prefect_client.crash_orphaned_runs(names, message)
+        cancelled = prefect_client.cancel_orphaned_runs(names, message)
     except Exception as exc:
-        logger.warning("[ORPHAN] Could not set the runs the restart cut short to Crashed; they stay RUNNING until "
+        logger.warning("[ORPHAN] Could not set the runs the restart cut short to Cancelled; they stay RUNNING until "
                        "the next start: %s", exc)
         return 0
-    return len(crashed)
+    return len(cancelled)
 
 
 def resume_asis_staging() -> int:
@@ -253,7 +256,7 @@ def main() -> None:
 
     # Runs the last pod was running when it died (#513).  Before the startup
     # scan: a PENDING orphan of music-scan would count as a scan waiting to run.
-    crash_orphaned_runs(deployments)
+    cancel_orphaned_runs(deployments)
 
     # Files already in the inbox get a scan of their own (homelab#2751).  Only
     # now: park_interrupted_imports() above has moved any album job a restart
