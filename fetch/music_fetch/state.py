@@ -474,17 +474,54 @@ CUTTING, BOUND = "cutting", "bound"
 class Binding:
     """A playlist the two-way sync has cut over (or is cutting over) to a Navidrome
     playlist of its own: that playlist's ID (None until it is created), the
-    binding's *state* (:data:`CUTTING` or :data:`BOUND`), and when it was bound."""
+    binding's *state* (:data:`CUTTING` or :data:`BOUND`), when it was bound, and
+    when its cutover began (migration 27)."""
 
     navidrome_id: str | None
     state: str
     bound_at: datetime | None = None
+    cut_at: datetime | None = None
 
 
 def load_bindings(conn: psycopg.Connection) -> dict[str, Binding]:
     """Every playlist's binding, by name.  A playlist without one isn't in it."""
-    return {playlist: Binding(navidrome_id, st, bound_at) for playlist, navidrome_id, st, bound_at in conn.execute(
-        "SELECT playlist, navidrome_id, state, bound_at FROM playlist_sync WHERE state IS NOT NULL ORDER BY playlist")}
+    return {playlist: Binding(navidrome_id, st, bound_at, cut_at)
+            for playlist, navidrome_id, st, bound_at, cut_at in conn.execute(
+                "SELECT playlist, navidrome_id, state, bound_at, cut_at FROM playlist_sync "
+                "WHERE state IS NOT NULL ORDER BY playlist")}
+
+
+def start_cutover(conn: psycopg.Connection, playlist: str) -> bool:
+    """Mark *playlist*'s cutover as begun (:data:`CUTTING`, ``cut_at`` now): from
+    here ``.m3u`` regen skips it.  A playlist with a snapshot keeps it until the
+    cutover retakes it; one without gets a row with none.  False, writing
+    nothing, when the playlist has a binding already."""
+    cur = conn.execute(
+        "INSERT INTO playlist_sync (playlist, snapshot_at, state, cut_at) VALUES (%s, NULL, 'cutting', now()) "
+        "ON CONFLICT (playlist) DO UPDATE SET state = 'cutting', cut_at = now(), navidrome_id = NULL, "
+        "bound_at = NULL WHERE playlist_sync.state IS NULL", (playlist,))
+    return cur.rowcount == 1
+
+
+def record_cutover_playlist(conn: psycopg.Connection, playlist: str, navidrome_id: str) -> None:
+    """Record the Navidrome playlist *playlist*'s running cutover created (or adopted).
+    Raises RuntimeError when *playlist* isn't cutting."""
+    cur = conn.execute("UPDATE playlist_sync SET navidrome_id = %s WHERE playlist = %s AND state = 'cutting'",
+                       (navidrome_id, playlist))
+    if cur.rowcount != 1:
+        raise RuntimeError(f"{playlist} is not being cut over")
+
+
+def bind(conn: psycopg.Connection, playlist: str, held: Iterable[tuple[int, str | None]]) -> None:
+    """End *playlist*'s cutover: its snapshot replaced with *held* and its binding
+    :data:`BOUND`, in one transaction.  Raises RuntimeError when it isn't cutting
+    with its Navidrome playlist recorded."""
+    with conn.transaction():
+        cur = conn.execute("UPDATE playlist_sync SET state = 'bound', bound_at = now() "
+                           "WHERE playlist = %s AND state = 'cutting' AND navidrome_id IS NOT NULL", (playlist,))
+        if cur.rowcount != 1:
+            raise RuntimeError(f"{playlist} is not being cut over, or has no Navidrome playlist recorded")
+        save_snapshot(conn, playlist, held)
 
 
 # ---------------------------------------------------------------------------

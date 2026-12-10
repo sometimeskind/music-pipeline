@@ -230,6 +230,13 @@ def install(client) -> None:
     if mode() == "app":
         _report(False)
         return
+    client.auth_manager = _user_auth()
+    logger.info("[SPOTIFY] reads use the user token (SPOTIFY_AUTH=user, %s)", client.auth_manager.path)
+
+
+def _user_auth() -> UserAuth:
+    """The user grant on the live token file, seeded first.  Raises
+    :class:`SpotifyAuthFailed` when the seed can't be copied."""
     path = token_file()
     try:
         seed(path)
@@ -238,7 +245,20 @@ def install(client) -> None:
         raise SpotifyAuthFailed(
             f"cannot seed the Spotify user token file {path}: {exc}"
         ) from exc
-    client.auth_manager = UserAuth(
-        os.environ["SPOTIFY_CLIENT_ID"], os.environ["SPOTIFY_CLIENT_SECRET"], path
-    )
-    logger.info("[SPOTIFY] reads use the user token (SPOTIFY_AUTH=user, %s)", path)
+    return UserAuth(os.environ["SPOTIFY_CLIENT_ID"], os.environ["SPOTIFY_CLIENT_SECRET"], path)
+
+
+def user_client():
+    """A spotipy client of its own under the user token, for a caller outside spotdl
+    (the two-way sync's checks), with the fail-fast rate limit mounted.  Raises
+    :class:`SpotifyAuthFailed` unless ``SPOTIFY_AUTH`` is ``user``: only the user
+    token says whose account it is."""
+    if mode() != "user":
+        raise SpotifyAuthFailed(f"SPOTIFY_AUTH is {mode()}, not user: no Spotify account to act as")
+    import spotipy  # noqa: PLC0415
+
+    from music_fetch import spotify_limit  # noqa: PLC0415
+
+    client = spotipy.Spotify(auth_manager=_user_auth(), requests_timeout=TOKEN_TIMEOUT_SECONDS)
+    spotify_limit.install(client)
+    return client

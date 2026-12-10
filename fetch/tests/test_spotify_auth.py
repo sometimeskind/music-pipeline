@@ -286,3 +286,23 @@ def test_user_mode_seed_failure_reports_and_fails(monkeypatch, pushes) -> None:
 
 def _raise_permission(path, data):
     raise PermissionError(f"refusing to write a token into {path.parent}")
+
+
+# --- a client of its own (the two-way sync's checks) ---------------------------
+
+
+def test_user_client_refuses_without_the_user_token(pushes) -> None:
+    with pytest.raises(SpotifyAuthFailed, match="SPOTIFY_AUTH is app"):
+        spotify_auth.user_client()
+
+
+def test_user_client_uses_the_user_token_and_fails_fast(monkeypatch, pushes) -> None:
+    from music_fetch import spotify_limit
+
+    monkeypatch.setenv("SPOTIFY_AUTH", "user")
+    monkeypatch.setattr(spotify_limit, "_load", lambda: None)
+    _write(spotify_auth.token_seed(), _token())
+    client = spotify_auth.user_client()
+    assert isinstance(client.auth_manager, UserAuth)
+    assert client._auth_headers() == {"Authorization": "Bearer at-1"}
+    assert isinstance(client._session.get_adapter("https://api.spotify.com/"), spotify_limit.FailFastAdapter)

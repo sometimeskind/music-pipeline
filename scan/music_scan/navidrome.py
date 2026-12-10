@@ -350,3 +350,12 @@ def remove_tracks(url: str, headers: dict[str, str], playlist_id: str, positions
                         params={"id": list(positions)}, timeout=30).raise_for_status()
     except requests.RequestException as exc:
         raise RuntimeError(f"Could not remove from Navidrome playlist {playlist_id}: {_failure(exc)}") from None
+
+
+def delete_playlist(url: str, headers: dict[str, str], playlist_id: str) -> None:
+    """Delete playlist *playlist_id* (``DELETE /api/playlist/{id}``), as the sweep does.
+    Raises RuntimeError when the request fails."""
+    try:
+        requests.delete(f"{url}/api/playlist/{playlist_id}", headers=headers, timeout=10).raise_for_status()
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Could not delete Navidrome playlist {playlist_id}: {_failure(exc)}") from None

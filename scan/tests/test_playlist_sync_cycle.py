@@ -4,6 +4,7 @@ takes once and never advances, orphaned snapshots, and its report."""
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 from datetime import datetime, timezone
@@ -177,6 +178,8 @@ def test_mode(monkeypatch):
     assert cycle.mode() == "off"
     monkeypatch.setenv(cycle.MODE_ENV, " Dry-Run ")
     assert cycle.mode() == "dry-run"
+    monkeypatch.setenv(cycle.MODE_ENV, "navidrome")
+    assert cycle.mode() == "navidrome"
     monkeypatch.setenv(cycle.MODE_ENV, "on")
     with pytest.raises(ValueError, match="PLAYLIST_SYNC='on'"):
         cycle.mode()
@@ -551,3 +554,277 @@ def test_each_metric_family_is_declared_once(env):
     for body in env.pushed.values():
         types = [line for line in body.splitlines() if line.startswith("# TYPE")]
         assert len(types) == len(set(types))
+
+
+# --- the cutover (phase 4) ------------------------------------------------------------------
+
+TWOWAY_CONF = CONF.replace("ppppppppppppppppppppp1", "ppppppppppppppppppppp1  twoway")
+
+
+@pytest.fixture
+def cut(env, monkeypatch):
+    """``env`` with ``pl`` flagged twoway and ``PLAYLIST_SYNC=navidrome``; Spotify
+    says the token's user owns it; Navidrome creates and deletes playlists in its
+    listing; the pipeline slot is free."""
+    from music_fetch import spotify_auth
+    from music_scan import playlist_cutover
+
+    (env.tmp / "playlists.conf").write_text(TWOWAY_CONF)
+    monkeypatch.setenv(cycle.MODE_ENV, "navidrome")
+    env.listing = [_pls("imp", "pl")]
+    env.list_playlists.return_value = env.listing
+
+    env.spotify = mock.MagicMock()
+    env.spotify.me.return_value = {"id": "me"}
+    env.spotify.playlist.return_value = {"owner": {"id": "me"}, "collaborative": False}
+    monkeypatch.setattr(spotify_auth, "mode", lambda: "user")
+    monkeypatch.setattr(spotify_auth, "user_client", lambda: env.spotify)
+
+    def create(name, songs):
+        pid = f"api{len(env.created) + 1}"
+        env.created.append((name, list(songs)))
+        env.listing.append({**_api_pls(pid, name), "createdAt": datetime.now(timezone.utc).isoformat()
+                            .replace("+00:00", "Z")})
+        env.tracks[pid] = [_row(_rel(env, song), song) for song in songs]
+        return pid
+
+    def delete(url, headers, pid):
+        env.deleted.append(pid)
+        env.listing[:] = [p for p in env.listing if p["id"] != pid]
+
+    env.created, env.deleted, env.held = [], [], []
+    env.create = mock.Mock(side_effect=create)
+    monkeypatch.setattr(navidrome, "create_playlist", env.create)
+    monkeypatch.setattr(navidrome, "delete_playlist", delete)
+    env.events = mock.Mock(return_value=True)
+    monkeypatch.setattr(events, "record", env.events)
+    env.busy = False
+
+    @contextlib.contextmanager
+    def hold():
+        if env.busy:
+            raise playlist_cutover.SlotBusy("pipeline")
+        env.held.append(True)
+        yield
+
+    env.hold = hold
+    return env
+
+
+def _rel(env, song):
+    """The library path of the track whose song is *song* in env's imported playlist."""
+    return next(r["path"] for r in env.tracks.get("imp", []) if r["mediaFileId"] == song)
+
+
+def _bindings():
+    with state.session() as conn:
+        return state.load_bindings(conn)
+
+
+def test_under_dry_run_a_twoway_playlist_would_cut_over_and_nothing_is_written(cut, monkeypatch, caplog):
+    monkeypatch.setenv(cycle.MODE_ENV, "dry-run")
+    with caplog.at_level(logging.INFO, logger="music_scan.playlist_sync_cycle"):
+        assert cycle.run(_free, cut.hold) == "ok"
+    assert "[SYNC] pl: twoway, would cut over (under PLAYLIST_SYNC=navidrome)" in caplog.text
+    assert cut.held == [] and cut.created == [] and _bindings() == {}
+    cut.spotify.playlist.assert_not_called()
+    assert (cut.tmp / "playlists" / "pl.m3u").exists()
+
+
+def test_navidrome_cuts_a_twoway_playlist_over_in_six_steps(cut, caplog):
+    with caplog.at_level(logging.INFO):
+        assert cycle.run(_free, cut.hold) == "ok"
+    assert cut.held == [True]
+    cut.spotify.playlist.assert_called_once_with("https://open.spotify.com/playlist/ppppppppppppppppppppp1",
+                                                 fields="owner.id,collaborative")
+    assert cut.created == [("pl", ["s1", "s2", "s3"])]  # seeded with the import's songs, in order
+    assert not (cut.tmp / "playlists" / "pl.m3u").exists()
+    assert cut.deleted == ["imp"]
+    binding = _bindings()["pl"]
+    assert (binding.navidrome_id, binding.state) == ("api1", "bound")
+    assert binding.bound_at is not None and binding.cut_at is not None
+    assert _snapshots() == {"pl": [(1, "s1"), (2, "s2"), (3, "s3")]}
+    assert "[CUTOVER] pl: bound to the Navidrome playlist api1 (3 song(s)), snapshot retaken: 3 item(s)" in caplog.text
+    cut.events.assert_called_once()
+    assert cut.events.call_args.args[0] == "playlist_cutover"
+    assert cut.events.call_args.kwargs["data"] == {"playlist": "pl", "navidrome_id": "api1", "imported": ["imp"],
+                                                   "songs": 3, "snapshot": 3, "adopted": False}
+    assert 'music_playlist_sync_skipped{playlist="pl",reason="cutting"} 1' in cut.pushed["music_playlist_sync_ok"]
+
+    # The next cycle reads the bound playlist by its ID, and only reports.
+    cut.playlist_tracks.reset_mock()
+    assert cycle.run(_free, cut.hold) == "ok"
+    cut.playlist_tracks.assert_called_once_with(URL, HEADERS, "api1")
+    assert cut.created == [("pl", ["s1", "s2", "s3"])] and cut.held == [True]
+    plans = _series(cut.pushed["music_playlist_sync_ok"])
+    assert 'music_playlist_sync_pending{playlist="pl",kind="local_delete"} 0' in plans
+    assert _snapshots() == {"pl": [(1, "s1"), (2, "s2"), (3, "s3")]}
+
+
+@pytest.mark.parametrize("owner, collaborative, refused", [
+    ("me", False, False),
+    ("someone", True, False),
+    ("someone", False, True),
+])
+def test_twoway_is_refused_on_a_spotify_playlist_the_user_neither_owns_nor_collaborates_on(
+        cut, caplog, owner, collaborative, refused):
+    cut.spotify.playlist.return_value = {"owner": {"id": owner}, "collaborative": collaborative}
+    cut.listing.append(_pls("o", "other"))
+    cut.tracks["o"] = [_row("library/one.m4a", "s1")]
+    with caplog.at_level(logging.INFO):
+        assert cycle.run(_free, cut.hold) == "ok"
+    plans = _series(cut.pushed["music_playlist_sync_ok"])
+    assert 'music_playlist_sync_would_trip{playlist="other",rule="no_store"} 1' in plans  # the rest goes on
+    if refused:
+        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        assert errors == ["[SYNC] pl: twoway refused: the Spotify playlist is someone's and isn't collaborative, "
+                          "and the sync acts as me"]
+        assert 'music_playlist_sync_skipped{playlist="pl",reason="twoway_refused"} 1' in plans
+        assert not any('playlist="pl",kind=' in line for line in plans)
+        assert cut.held == [] and cut.created == [] and _bindings() == {}
+        assert (cut.tmp / "playlists" / "pl.m3u").exists()
+    else:
+        assert _bindings()["pl"].state == "bound"
+
+
+def test_twoway_is_refused_without_the_user_token(cut, monkeypatch, caplog):
+    from music_fetch import spotify_auth
+
+    monkeypatch.setattr(spotify_auth, "mode", lambda: "app")
+    with caplog.at_level(logging.ERROR):
+        assert cycle.run(_free, cut.hold) == "ok"
+    assert "[SYNC] pl: twoway refused: SPOTIFY_AUTH is app" in caplog.text
+    assert 'reason="twoway_refused"' in cut.pushed["music_playlist_sync_ok"]
+    assert _bindings() == {}
+
+
+def test_twoway_is_refused_when_another_navidrome_user_owns_the_import(cut, caplog):
+    cut.listing[0] = _pls("imp", "pl", owner="someone")
+    with caplog.at_level(logging.ERROR):
+        assert cycle.run(_free, cut.hold) == "ok"
+    assert "[SYNC] pl: twoway refused: its Navidrome playlist belongs to someone, not u" in caplog.text
+    cut.spotify.playlist.assert_not_called()
+    assert _bindings() == {}
+
+
+def test_a_spotify_check_that_fails_leaves_the_playlist_to_the_next_cycle(cut, caplog):
+    cut.spotify.playlist.side_effect = RuntimeError("Spotify is down")
+    with caplog.at_level(logging.ERROR):
+        assert cycle.run(_free, cut.hold) == "ok"
+    assert "[SYNC] pl: could not check the Spotify playlist's owner" in caplog.text
+    assert 'music_playlist_sync_skipped{playlist="pl",reason="failed"} 1' in cut.pushed["music_playlist_sync_ok"]
+    assert _bindings() == {} and cut.held == []
+
+
+def test_a_busy_slot_leaves_the_cutover_to_the_next_cycle(cut, caplog):
+    cut.busy = True
+    with caplog.at_level(logging.INFO):
+        assert cycle.run(_free, cut.hold) == "ok"
+    assert "[CUTOVER] pl: the pipeline slot is taken; the next cycle tries again" in caplog.text
+    assert _bindings() == {} and cut.created == []
+    assert 'music_playlist_sync_pending{playlist="pl",kind="local_delete"} 0' in cut.pushed["music_playlist_sync_ok"]
+
+
+def test_no_cutover_without_a_slot_to_hold(cut, caplog):
+    with caplog.at_level(logging.WARNING):
+        assert cycle.run(_free) == "ok"
+    assert "[SYNC] no pipeline slot to hold: no playlist is cut over" in caplog.text
+    assert _bindings() == {}
+
+
+def test_a_cutover_that_fails_after_it_began_is_resumed_by_the_next_cycle(cut, caplog):
+    real = cut.create.side_effect
+    cut.create.side_effect = RuntimeError("Navidrome createPlaylist failed")
+    with caplog.at_level(logging.INFO):
+        assert cycle.run(_free, cut.hold) == "ok"
+    assert "[CUTOVER] pl: failed; the next cycle resumes it" in caplog.text
+    assert _bindings()["pl"].state == "cutting" and _bindings()["pl"].navidrome_id is None
+    assert 'music_playlist_sync_skipped{playlist="pl",reason="cutting"} 1' in cut.pushed["music_playlist_sync_ok"]
+    assert (cut.tmp / "playlists" / "pl.m3u").exists() and cut.deleted == []
+
+    cut.create.side_effect = real
+    cut.spotify.playlist.reset_mock()
+    assert cycle.run(_free, cut.hold) == "ok"
+    cut.spotify.playlist.assert_not_called()  # a running cutover isn't checked again
+    assert cut.created == [("pl", ["s1", "s2", "s3"])]
+    assert _bindings()["pl"].state == "bound"
+    assert cut.deleted == ["imp"]
+
+
+def test_a_resumed_cutover_adopts_the_playlist_it_created_before_a_crash(cut):
+    with state.session() as conn:
+        state.start_cutover(conn, "pl")
+    cut.listing += [{**_api_pls("old", "pl"), "createdAt": "2000-01-01T00:00:00Z"},  # the operator's, long ago
+                    {**_api_pls("made", "pl"), "createdAt": "2099-01-01T00:00:00Z"}]
+    cut.tracks["made"] = [_row("library/one.m4a", "s1"), _row("library/two.m4a", "s2")]
+    assert cycle.run(_free, cut.hold) == "ok"
+    cut.create.assert_not_called()
+    assert _bindings()["pl"].navidrome_id == "made" and _bindings()["pl"].state == "bound"
+    assert _snapshots() == {"pl": [(1, "s1"), (2, "s2")]}
+    assert cut.events.call_args.kwargs["data"]["adopted"] is True
+
+
+def test_a_resumed_cutover_with_two_playlists_to_adopt_stops(cut, caplog):
+    with state.session() as conn:
+        state.start_cutover(conn, "pl")
+    cut.listing += [{**_api_pls(pid, "pl"), "createdAt": "2099-01-01T00:00:00Z"} for pid in ("a", "b")]
+    with caplog.at_level(logging.ERROR):
+        assert cycle.run(_free, cut.hold) == "ok"
+    assert "2 Navidrome playlists named pl were created since its cutover began (a, b)" in caplog.text
+    cut.create.assert_not_called()
+    assert _bindings()["pl"].state == "cutting"
+
+
+def test_a_cutover_resumed_after_the_import_was_deleted_binds(cut):
+    """Crashed between step 5 and 6: the .m3u and the import are gone, the playlist recorded."""
+    with state.session() as conn:
+        state.start_cutover(conn, "pl")
+        state.record_cutover_playlist(conn, "pl", "api9")
+    (cut.tmp / "playlists" / "pl.m3u").unlink()
+    cut.listing[:] = [_api_pls("api9", "pl")]
+    cut.tracks["api9"] = cut.tracks.pop("imp")
+    assert cycle.run(_free, cut.hold) == "ok"
+    assert _bindings()["pl"].state == "bound"
+    assert cut.deleted == [] and cut.created == []
+    assert _snapshots() == {"pl": [(1, "s1"), (2, "s2"), (3, "s3")]}
+
+
+def test_a_running_cutover_is_not_resumed_under_dry_run(cut, monkeypatch):
+    monkeypatch.setenv(cycle.MODE_ENV, "dry-run")
+    with state.session() as conn:
+        state.start_cutover(conn, "pl")
+    assert cycle.run(_free, cut.hold) == "ok"
+    assert cut.held == [] and _bindings()["pl"].state == "cutting"
+
+
+def test_a_cutover_writes_nothing_while_navidrome_scans(cut, caplog):
+    cut.scanning.side_effect = [False, False, True]  # the cycle's two checks, then the cutover's
+    with caplog.at_level(logging.INFO):
+        assert cycle.run(_free, cut.hold) == "ok"
+    assert "[CUTOVER] pl: Navidrome is scanning; the next cycle tries again" in caplog.text
+    assert _bindings() == {} and cut.created == []
+
+
+def test_cutover_state_writes_refuse_out_of_order():
+    with state.session() as conn:
+        with pytest.raises(RuntimeError, match="not being cut over"):
+            state.record_cutover_playlist(conn, "pl", "api1")
+        assert state.start_cutover(conn, "pl")
+        assert not state.start_cutover(conn, "pl")  # it has a binding already
+        with pytest.raises(RuntimeError, match="no Navidrome playlist recorded"):
+            state.bind(conn, "pl", [(1, "s1")])
+        state.record_cutover_playlist(conn, "pl", "api1")
+        state.bind(conn, "pl", [(1, "s1")])
+        assert not state.start_cutover(conn, "pl")
+    assert _bindings()["pl"].state == "bound"
+    assert _snapshots() == {"pl": [(1, "s1")]}
+
+
+def test_starting_a_cutover_keeps_a_dry_run_snapshot_until_the_retake():
+    _seed("pl", [(1, "s1")])
+    with state.session() as conn:
+        state.start_cutover(conn, "pl")
+    assert _snapshots() == {"pl": [(1, "s1")]}
+    with state.session() as conn:
+        state.start_cutover(conn, "fresh")
+    assert "fresh" not in _snapshots()  # a new row has no snapshot, not an empty one
