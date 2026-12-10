@@ -676,8 +676,8 @@ def test_startup_with_the_prefect_server_unreachable_only_logs(tmp_path, scan_de
     assert warning.startswith("Startup: 2 file(s) waiting in the inbox; could not schedule a scan")
 
 
-# The runs a restart killed (#513): the service's start sets them to Crashed,
-# against the same test server.
+# The runs a restart killed (#513): the service's start sets them to Cancelled
+# (homelab#3770), against the same test server.
 
 
 def _deployment(flow_name: str):
@@ -712,7 +712,7 @@ def _state(run) -> str:
 
 
 def _served(*flow_names):
-    """What ``cli.main`` hands ``crash_orphaned_runs``: ``serve()``'s deployments."""
+    """What ``cli.main`` hands ``cancel_orphaned_runs``: ``serve()``'s deployments."""
     from types import SimpleNamespace
 
     return [SimpleNamespace(flow_name=name, name=name) for name in flow_names]
@@ -721,18 +721,21 @@ def _served(*flow_names):
 SERVED = ("music-fetch", "music-scan", "music-albums", "music-playlist-sync", "music-album-import")
 
 
-def _crash_orphans(deployments):
+def _cancel_orphans(deployments):
     """The service's start-up step, against the test server; returns (count, prefect_client logger)."""
     from music_service import cli, prefect_client
 
     with patch.object(prefect_client, "_has_server", return_value=True), \
          patch.object(prefect_client, "logger") as logger:
-        count = cli.crash_orphaned_runs(deployments)
+        count = cli.cancel_orphaned_runs(deployments)
     return count, logger
 
 
-def test_startup_crashes_the_running_and_pending_runs_of_the_served_deployments(scan_deployment, monkeypatch):
-    """#513: a restart leaves no RUNNING or PENDING run of a deployment this pod serves."""
+def test_startup_cancels_the_running_and_pending_runs_of_the_served_deployments(scan_deployment, monkeypatch):
+    """#513: a restart leaves no RUNNING or PENDING run of a deployment this pod
+    serves.  homelab#3770: they go to Cancelled, not Crashed, so a restart (a
+    rollout, a node reboot) doesn't count as a failed run and page
+    PrefectDeploymentFailing."""
     from prefect.states import Completed, Pending, Running
 
     from music_service import prefect_client
@@ -748,26 +751,26 @@ def test_startup_crashes_the_running_and_pending_runs_of_the_served_deployments(
     other_running = _run(other, Running())  # another service's flow on the same server
 
     # music-fetch and music-playlist-sync have no deployment on the test server: a first start.
-    count, logger = _crash_orphans(_served(*SERVED))
+    count, logger = _cancel_orphans(_served(*SERVED))
 
-    crashed = [scan_running, scan_pending, albums_running, *imports_running]
-    assert count == len(crashed)
-    assert [_state(r) for r in crashed] == ["CRASHED"] * len(crashed)
+    cancelled = [scan_running, scan_pending, albums_running, *imports_running]
+    assert count == len(cancelled)
+    assert [_state(r) for r in cancelled] == ["CANCELLED"] * len(cancelled)
     assert [_state(r) for r in (scan_waiting, imports_done, other_running)] == ["SCHEDULED", "COMPLETED", "RUNNING"]
-    expected = sorted(f"[ORPHAN] {flow} {run.id} → Crashed" for flow, run in [
+    expected = sorted(f"[ORPHAN] {flow} {run.id} → Cancelled" for flow, run in [
         ("music-scan", scan_running), ("music-scan", scan_pending), ("music-albums", albums_running),
         *(("music-album-import", r) for r in imports_running)])
     assert sorted(_logged(logger.info)) == expected
     logger.warning.assert_not_called()
 
 
-def test_the_crashed_state_names_the_restart(scan_deployment, monkeypatch):
+def test_the_cancelled_state_names_the_restart(scan_deployment, monkeypatch):
     from prefect.client.orchestration import get_client
     from prefect.states import Running
 
     monkeypatch.setenv("HOSTNAME", "music-pipeline-7c9d-x2v4q")
     run = _run(scan_deployment, Running())
-    _crash_orphans(_served("music-scan"))
+    _cancel_orphans(_served("music-scan"))
     with get_client(sync_client=True) as client:
         state = client.read_flow_run(run.id).state
     assert state.message == ("The music-pipeline service restarted (pod music-pipeline-7c9d-x2v4q) while this run "
@@ -783,7 +786,7 @@ def test_after_the_startup_cleanup_a_scan_trigger_is_no_longer_pending(scan_depl
     _run(scan_deployment, Running())
     with patch.object(prefect_client, "_has_server", return_value=True):
         assert prefect_client.pending_state(prefect_client.SCAN_DEPLOYMENT) == "RUNNING"
-        _crash_orphans(_served("music-scan"))
+        _cancel_orphans(_served("music-scan"))
         assert prefect_client.pending_state(prefect_client.SCAN_DEPLOYMENT) is None
 
 
@@ -796,20 +799,20 @@ def test_startup_cleanup_with_the_prefect_server_unreachable_only_logs(scan_depl
 
     run = _run(scan_deployment, Running())
     with temporary_settings({PREFECT_API_URL: "http://127.0.0.1:9/api"}), patch.object(cli, "logger") as logger:
-        count, _ = _crash_orphans(_served(*SERVED))
+        count, _ = _cancel_orphans(_served(*SERVED))
     assert count == 0
     assert _state(run) == "RUNNING"
     (warning,) = _logged(logger.warning)
-    assert warning.startswith("[ORPHAN] Could not set the runs the restart cut short to Crashed")
+    assert warning.startswith("[ORPHAN] Could not set the runs the restart cut short to Cancelled")
 
 
 def test_startup_cleanup_in_direct_mode_does_nothing():
     from music_service import cli, prefect_client
 
     with patch.object(prefect_client, "_has_server", return_value=False), \
-         patch.object(prefect_client, "crash_orphaned_runs") as crash:
-        assert cli.crash_orphaned_runs(_served(*SERVED)) == 0
-    crash.assert_not_called()
+         patch.object(prefect_client, "cancel_orphaned_runs") as cancel:
+        assert cli.cancel_orphaned_runs(_served(*SERVED)) == 0
+    cancel.assert_not_called()
 
 
 def test_a_scan_running_past_the_bound_no_longer_counts_as_pending(scan_deployment, monkeypatch):
