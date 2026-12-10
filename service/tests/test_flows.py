@@ -676,8 +676,8 @@ def test_startup_with_the_prefect_server_unreachable_only_logs(tmp_path, scan_de
     assert warning.startswith("Startup: 2 file(s) waiting in the inbox; could not schedule a scan")
 
 
-# The runs a restart killed (#513): the service's start sets them to Crashed,
-# against the same test server.
+# The runs a restart killed (#513): the service's start sets them to Cancelled
+# (homelab#3770), against the same test server.
 
 
 def _deployment(flow_name: str):
@@ -731,8 +731,11 @@ def _crash_orphans(deployments):
     return count, logger
 
 
-def test_startup_crashes_the_running_and_pending_runs_of_the_served_deployments(scan_deployment, monkeypatch):
-    """#513: a restart leaves no RUNNING or PENDING run of a deployment this pod serves."""
+def test_startup_cancels_the_running_and_pending_runs_of_the_served_deployments(scan_deployment, monkeypatch):
+    """#513: a restart leaves no RUNNING or PENDING run of a deployment this pod
+    serves.  homelab#3770: they go to Cancelled, not Crashed, so a restart (a
+    rollout, a node reboot) doesn't count as a failed run and page
+    PrefectDeploymentFailing."""
     from prefect.states import Completed, Pending, Running
 
     from music_service import prefect_client
@@ -750,18 +753,18 @@ def test_startup_crashes_the_running_and_pending_runs_of_the_served_deployments(
     # music-fetch and music-playlist-sync have no deployment on the test server: a first start.
     count, logger = _crash_orphans(_served(*SERVED))
 
-    crashed = [scan_running, scan_pending, albums_running, *imports_running]
-    assert count == len(crashed)
-    assert [_state(r) for r in crashed] == ["CRASHED"] * len(crashed)
+    cancelled = [scan_running, scan_pending, albums_running, *imports_running]
+    assert count == len(cancelled)
+    assert [_state(r) for r in cancelled] == ["CANCELLED"] * len(cancelled)
     assert [_state(r) for r in (scan_waiting, imports_done, other_running)] == ["SCHEDULED", "COMPLETED", "RUNNING"]
-    expected = sorted(f"[ORPHAN] {flow} {run.id} → Crashed" for flow, run in [
+    expected = sorted(f"[ORPHAN] {flow} {run.id} → Cancelled" for flow, run in [
         ("music-scan", scan_running), ("music-scan", scan_pending), ("music-albums", albums_running),
         *(("music-album-import", r) for r in imports_running)])
     assert sorted(_logged(logger.info)) == expected
     logger.warning.assert_not_called()
 
 
-def test_the_crashed_state_names_the_restart(scan_deployment, monkeypatch):
+def test_the_cancelled_state_names_the_restart(scan_deployment, monkeypatch):
     from prefect.client.orchestration import get_client
     from prefect.states import Running
 
@@ -800,7 +803,7 @@ def test_startup_cleanup_with_the_prefect_server_unreachable_only_logs(scan_depl
     assert count == 0
     assert _state(run) == "RUNNING"
     (warning,) = _logged(logger.warning)
-    assert warning.startswith("[ORPHAN] Could not set the runs the restart cut short to Crashed")
+    assert warning.startswith("[ORPHAN] Could not set the runs the restart cut short to Cancelled")
 
 
 def test_startup_cleanup_in_direct_mode_does_nothing():
