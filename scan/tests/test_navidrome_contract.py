@@ -211,3 +211,18 @@ def test_a_failed_write_raises_without_the_url(call):
             pytest.raises(RuntimeError) as exc:
         call()
     assert "HTTPError (HTTP 500)" in str(exc.value) and "secret" not in str(exc.value)
+
+
+def test_delete_playlist_deletes_it_by_id():
+    with mock.patch("music_scan.navidrome.requests.delete", return_value=_resp({})) as delete:
+        navidrome.delete_playlist(URL, HEADERS, "p1")
+    delete.assert_called_once_with(f"{URL}/api/playlist/p1", headers=HEADERS, timeout=10)
+
+
+def test_a_cutover_adopts_by_the_listings_created_at():
+    """The cutover's adoption reads a playlist's createdAt and ownerName from the listing."""
+    from music_scan import playlist_sync_cycle
+
+    for pls in _load("playlists-0.64.2.json"):
+        assert playlist_sync_cycle.parse_time(pls["createdAt"])
+        assert "ownerName" in pls and "name" in pls

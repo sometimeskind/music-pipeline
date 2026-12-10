@@ -1891,11 +1891,35 @@ def test_hold_waits_for_a_held_limit_then_takes_it():
 # ---------------------------------------------------------------------------
 
 
-def test_playlist_sync_flow_runs_a_cycle_with_the_pipeline_probe():
-    from music_service.flows import _pipeline_free, playlist_sync_flow
+def test_playlist_sync_flow_runs_a_cycle_with_the_pipeline_probe_and_hold():
+    from music_service.flows import _hold_for_cutover, _pipeline_free, playlist_sync_flow
     with patch("music_scan.playlist_sync_cycle.run") as run:
         playlist_sync_flow()
-    run.assert_called_once_with(_pipeline_free)
+    run.assert_called_once_with(_pipeline_free, _hold_for_cutover)
+
+
+def test_a_cutover_holds_the_pipeline_slot_and_a_busy_one_is_slot_busy():
+    """homelab#2361: the cutover holds the slot for its steps, waiting
+    CUTOVER_WAIT_SECONDS; a slot that stays taken is the cutover's SlotBusy."""
+    import contextlib
+
+    from music_scan import playlist_cutover
+    from music_service import flows
+
+    entered = []
+
+    @contextlib.contextmanager
+    def held(name, wait=None):
+        entered.append((name, wait))
+        yield
+
+    with patch.object(flows, "hold", side_effect=held):
+        with flows._hold_for_cutover():
+            assert entered == [("pipeline", flows.CUTOVER_WAIT_SECONDS)]
+    with patch.object(flows, "hold", side_effect=flows.Busy("pipeline")):
+        with pytest.raises(playlist_cutover.SlotBusy):
+            with flows._hold_for_cutover():
+                pytest.fail("the block ran without the slot")
 
 
 def test_the_pipeline_probe_takes_the_slot_and_lets_it_go():

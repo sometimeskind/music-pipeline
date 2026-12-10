@@ -497,6 +497,13 @@ MIGRATIONS: list[str] = [
         ADD CONSTRAINT playlist_sync_bound_check
             CHECK (state IS DISTINCT FROM 'bound' OR (navidrome_id IS NOT NULL AND bound_at IS NOT NULL));
     """,
+    # 27: when a cutover began (homelab#2361, phase 4), stamped with the 'cutting' state.
+    # A cutover that crashed between creating its Navidrome playlist and recording the ID
+    # adopts the one playlist of that name created since; a cutting row stuck for long is
+    # an alert.  Additive: an older image ignores it.
+    """
+    ALTER TABLE playlist_sync ADD COLUMN cut_at timestamptz;
+    """,
 ]
 
 

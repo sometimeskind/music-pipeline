@@ -1205,13 +1205,34 @@ def _pipeline_free() -> bool:
         return False
 
 
+# How long a playlist cutover waits for the pipeline slot (homelab#2361, phase 4).
+# It holds the slot for its few seconds, so no scan rewrites the .m3u it deletes;
+# a busy slot leaves the cutover to the next cycle.
+CUTOVER_WAIT_SECONDS = 5
+
+
+@contextlib.contextmanager
+def _hold_for_cutover() -> Iterator[None]:
+    """Hold the ``pipeline`` slot for a playlist cutover, up to
+    ``CUTOVER_WAIT_SECONDS`` of waiting, else raise ``playlist_cutover.SlotBusy``."""
+    from music_scan import playlist_cutover  # noqa: PLC0415
+
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(hold("pipeline", wait=CUTOVER_WAIT_SECONDS))
+        except Busy:
+            raise playlist_cutover.SlotBusy("pipeline") from None
+        yield
+
+
 @flow(name="music-playlist-sync", log_prints=True)
 def playlist_sync_flow() -> None:
-    """One two-way playlist sync cycle (``PLAYLIST_SYNC``; dry-run only so far).
+    """One two-way playlist sync cycle (``PLAYLIST_SYNC``: ``dry-run`` reports;
+    ``navidrome`` cuts a ``twoway`` playlist over too).
 
     A failed cycle is the ``error`` outcome on the Pushgateway, not a failed
     flow run: ``MusicPlaylistSyncFailing`` judges the rate, and a failed run
     every few hours would page through ``PrefectDeploymentFailing``."""
     from music_scan import playlist_sync_cycle  # noqa: PLC0415
 
-    playlist_sync_cycle.run(_pipeline_free)
+    playlist_sync_cycle.run(_pipeline_free, _hold_for_cutover)

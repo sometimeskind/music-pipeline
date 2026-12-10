@@ -229,6 +229,11 @@ KINDS: dict[str, Kind] = {
                            "for the operator.", ("playlist", "file", "path", "days")),
     "playlist_deleted": Kind(PLAYLIST, "[NAVIDROME]: a Navidrome playlist deleted because its .m3u is gone.",
                              ("playlist", "path", "navidrome_id", "songs")),
+    "playlist_cutover": Kind(PLAYLIST, "[CUTOVER]: a twoway playlist moved from the Navidrome playlist imported from "
+                                       "its .m3u to one of the two-way sync's own (homelab#2361), seeded with the "
+                                       "imported playlist's songs; data.adopted when a resumed cutover found the "
+                                       "playlist it had created.",
+                             ("playlist", "navidrome_id", "imported", "songs", "snapshot", "adopted")),
     "playlist_entry_added": Kind(PLAYLIST, "[STORE]: an entry joined a playlist store (data.by: who); a store's "
                                            "first write or a change of over 100 entries is one summary event.",
                                  ("playlist", "by", "key", "song_id", "isrc", "url", "artist", "title", "item_id",

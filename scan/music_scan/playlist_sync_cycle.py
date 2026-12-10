@@ -1,11 +1,15 @@
-"""One cycle of the two-way playlist sync (homelab#2361): dry-run only so far.
+"""One cycle of the two-way playlist sync (homelab#2361): it reports, and cuts over.
 
 The ``music-playlist-sync`` flow runs a cycle every 5 minutes while
-``PLAYLIST_SYNC`` is ``dry-run`` (``off``, the default, runs none).  A cycle
-reads, for each covered playlist, its store, its snapshot and its Navidrome
-playlist, and hands them to the merge core (:func:`playlist_sync.plan`).  It
-writes nothing to Spotify, Navidrome or the store, and records no event: it
-reports what the first ``on`` cycle would do.
+``PLAYLIST_SYNC`` is ``dry-run`` or ``navidrome`` (``off``, the default, runs
+none).  A cycle reads, for each covered playlist, its store, its snapshot and
+its Navidrome playlist, and hands them to the merge core
+(:func:`playlist_sync.plan`).  It writes nothing to Spotify or the store, and
+reports what the first ``on`` cycle would do.  Under ``navidrome`` it also cuts
+one ``twoway`` playlist over to a Navidrome playlist of the sync's own
+(:mod:`music_scan.playlist_cutover`), the only Navidrome write so far; under
+``dry-run`` it logs that it would.  Bound playlists are compared and reported
+only, in both modes.
 
 **Covered** is every playlist in ``playlists.conf`` that could become two-way:
 none of ``oneway``, ``nosync`` or ``album`` (``later`` is not in it), narrowed
@@ -49,7 +53,9 @@ none of the import's skips apply to it (its playlist has no ``.m3u`` and sync
 off).  When that playlist is gone from Navidrome it is skipped
 (``bound_playlist_missing``) and logged at ERROR every cycle: the cycle never
 re-creates it.  One whose cutover is still running is skipped (``cutting``):
-the cutover finishes it.  Nothing binds a playlist yet.
+the cutover finishes it.  The cutover (``navidrome`` only) binds a playlist; a
+cutover that is refused (``twoway_refused``) leaves it unbound and compared no
+further that cycle.
 
 **Snapshots** (``playlist_sync``, migration 24).  The first cycle that reads
 a playlist takes its snapshot; a dry run never advances one, so pending is
@@ -81,13 +87,14 @@ pending series that cycle, so it never reads as zero pending.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
 import os
 import re
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from datetime import datetime
 from pathlib import PurePosixPath
 
@@ -102,8 +109,8 @@ logger = logging.getLogger(__name__)
 
 MODE_ENV = "PLAYLIST_SYNC"
 PLAYLISTS_ENV = "PLAYLIST_SYNC_PLAYLISTS"
-OFF, DRY_RUN = "off", "dry-run"
-MODES = (OFF, DRY_RUN)
+OFF, DRY_RUN, NAVIDROME = "off", "dry-run", "navidrome"
+MODES = (OFF, DRY_RUN, NAVIDROME)
 
 # Cycle outcomes.
 OK, BUSY, SCANNING, ERROR = "ok", "busy", "scanning", "error"
@@ -111,6 +118,7 @@ OUTCOMES = (OK, BUSY, SCANNING, ERROR)
 # Why a covered playlist was left out of a cycle.
 NO_NAVIDROME, SYNC_OFF, M3U_NEWER, FAILED = "no_navidrome_playlist", "navidrome_sync_off", "m3u_newer", "failed"
 BOUND_MISSING, CUTTING = "bound_playlist_missing", "cutting"
+REFUSED = "twoway_refused"
 # Breaker rules, for the would-trip series.
 RULES = (playlist_sync.NO_STORE, playlist_sync.EMPTY, playlist_sync.WRITES, playlist_sync.DELETES)
 # The pending kinds the phase-2 done-when needs at zero; the others are reported only.
@@ -127,8 +135,8 @@ JOB, OK_JOB = "music_playlist_sync", "music_playlist_sync_ok"
 
 
 def mode() -> str:
-    """``PLAYLIST_SYNC``: ``off`` (the default) or ``dry-run``.  Raises
-    ValueError on anything else: ``on`` comes with the Spotify writes."""
+    """``PLAYLIST_SYNC``: ``off`` (the default), ``dry-run`` or ``navidrome``.
+    Raises ValueError on anything else: ``on`` comes with the Spotify writes."""
     value = (os.environ.get(MODE_ENV) or OFF).strip().lower()
     if value not in MODES:
         raise ValueError(f"{MODE_ENV}={value!r} is not one of {', '.join(MODES)}")
@@ -149,6 +157,18 @@ class Result:
     owner: str = ""
 
 
+@dataclasses.dataclass(frozen=True)
+class Nav:
+    """Where the cycle reads Navidrome: its URL, the native API's headers, the
+    logged-in user, and its views of ``playlists/`` and the music folder."""
+
+    url: str
+    headers: Mapping[str, str]
+    user: str
+    playlists_dir: PurePosixPath
+    music_dir: PurePosixPath
+
+
 @dataclasses.dataclass
 class Cycle:
     results: list[Result]
@@ -158,6 +178,14 @@ class Cycle:
     bound: frozenset[str] = frozenset()
     user: str = ""
     labels: Mapping[int, str] = dataclasses.field(default_factory=dict)
+    # The covered twoway playlists not bound yet, those whose cutover is running
+    # first, then playlists.conf order: the cutover's candidates.
+    twoway: list[str] = dataclasses.field(default_factory=list)
+    bindings: Mapping[str, state.Binding] = dataclasses.field(default_factory=dict)
+    # Each covered playlist's Spotify URL.
+    urls: Mapping[str, str] = dataclasses.field(default_factory=dict)
+    nav: Nav | None = None
+    mode: str = DRY_RUN
 
 
 def coverage(conf: Sequence[config.PlaylistConfig], only: Collection[str] = ()) -> tuple[list[str], dict[str, str]]:
@@ -272,6 +300,39 @@ def to_track(row: Mapping, nd_music: PurePosixPath, folded: Mapping[str, list],
                  promotable=item is not None and bool(item_spotify_ids(item) or item_isrcs(item))), ambiguous
 
 
+@dataclasses.dataclass(frozen=True)
+class Lib:
+    """The library as the cycle reads it, all in memory."""
+
+    index: ItemIndex
+    by_album: Mapping
+    stamps: Mapping
+    folded: Mapping[str, list]
+    items: frozenset[int]
+    labels: Mapping[int, str]
+
+
+@contextlib.contextmanager
+def library() -> Iterator[Lib]:
+    """Read the beets library once for the cycle (or a cutover's retake)."""
+    with MusicLibrary(scan.LIBRARY_DB) as lib:
+        all_items = lib.all_items()
+        yield Lib(ItemIndex(all_items), playlists.by_album_id(all_items),
+                  playlists.record_stamps(scan._album_records()), by_fold(all_items),
+                  frozenset(item.id for item in all_items), {item.id: _label(item) for item in all_items})
+
+
+def retake(name: str, rows: Sequence[Mapping], lib: Lib, nd_music: PurePosixPath) -> list[Held]:
+    """A fresh snapshot of playlist *name* from its Navidrome playlist's track *rows*
+    (:func:`playlist_sync.take` against its store's view).  Raises RuntimeError
+    without a store."""
+    playlist = store.load(name)
+    if playlist is None:
+        raise RuntimeError(f"{name}: no store to take its snapshot against")
+    view = playlist_sync.view_of(entries_of(name, playlist, lib.index, lib.by_album, lib.stamps, lib.items))
+    return playlist_sync.take(view, [to_track(r, nd_music, lib.folded, (set(view),))[0] for r in rows])
+
+
 def halted(plan: Plan) -> bool:
     """Whether *plan* stopped at a trip that leaves nothing else filled in (rules 5 and 6)."""
     return any(t in (playlist_sync.NO_STORE, playlist_sync.EMPTY) for t in plan.trips)
@@ -281,7 +342,7 @@ def _label(item) -> str:
     return f"{item.artist or ''} — {item.title or ''}"
 
 
-def read() -> Cycle:
+def read(sync_mode: str = DRY_RUN) -> Cycle:
     """Read and plan every covered playlist.  Writes nothing.  Raises when
     Navidrome, ``playlists.conf``, the database or the library can't be read;
     a playlist that fails alone is skipped (:data:`FAILED`)."""
@@ -303,15 +364,13 @@ def read() -> Cycle:
     in_conf = {pl.name for pl in conf}
     orphans = {n: excluded.get(n, "not in playlists.conf") for n in snapshots if n not in in_conf or n in excluded}
 
+    twoway = {pl.name for pl in conf if pl.twoway}
+    candidates = [n for n in covered if n in twoway and n in bindings and bindings[n].state != state.BOUND]
+    candidates += [n for n in covered if n in twoway and n not in bindings]
+
     results: list[Result] = []
-    with MusicLibrary(scan.LIBRARY_DB) as lib:
-        all_items = lib.all_items()
-        library = ItemIndex(all_items)
-        by_album = playlists.by_album_id(all_items)
-        stamps = playlists.record_stamps(scan._album_records())
-        folded = by_fold(all_items)
-        items = {item.id for item in all_items}
-        labels = {item.id: _label(item) for item in all_items}
+    with library() as lib:
+        folded, items = lib.folded, lib.items
         for name in covered:
             binding = bindings.get(name)
             if binding is not None and binding.state != state.BOUND:
@@ -335,7 +394,8 @@ def read() -> Cycle:
                     continue
             try:
                 playlist = store.load(name)
-                entries = None if playlist is None else entries_of(name, playlist, library, by_album, stamps, items)
+                entries = None if playlist is None else entries_of(name, playlist, lib.index, lib.by_album, lib.stamps,
+                                                                   items)
                 held = snapshots.get(name)
                 prefer = (set(playlist_sync.view_of(entries or [])), {item for item, _ in held or ()})
                 read_tracks = [to_track(r, nd_music, folded, prefer)
@@ -355,7 +415,9 @@ def read() -> Cycle:
                                   view=len(playlist_sync.view_of(entries or [])), tracks=len(tracks),
                                   ambiguous=sum(a for _, a in read_tracks),
                                   owner=pls.get("ownerName") or ""))
-    return Cycle(results, orphans, frozenset(bindings), user, labels)
+    return Cycle(results, orphans, frozenset(bindings), user, lib.labels, candidates, bindings,
+                 {pl.name: pl.url for pl in conf if pl.name in covered},
+                 Nav(url, headers, user, nd_dir, nd_music), sync_mode)
 
 
 def commit(cycle: Cycle) -> None:
@@ -411,10 +473,13 @@ def report(cycle: Cycle, elapsed: float) -> None:
         _items("local delete", r.name, p.local_deletes, cycle.labels)
         _items("local add", r.name, [a.item for a in p.adds if not a.promote], cycle.labels)
         _items("promotion", r.name, [a.item for a in p.promotions], cycle.labels)
+    if cycle.mode == DRY_RUN:
+        for name in cycle.twoway:
+            logger.info("[SYNC] %s: twoway, would cut over (under %s=%s)", name, MODE_ENV, NAVIDROME)
     skipped = [f"{r.name} ({r.skipped})" for r in cycle.results if r.skipped]
     compared = sum(1 for r in cycle.results if r.plan is not None)
-    logger.info("[SYNC] dry-run cycle ok in %.1fs: %d covered, %d compared (%d snapshot(s) taken), %d skipped%s, "
-                "%d would-trip(s); pending %s", elapsed, len(cycle.results), compared, taken, len(skipped),
+    logger.info("[SYNC] %s cycle ok in %.1fs: %d covered, %d compared (%d snapshot(s) taken), %d skipped%s, "
+                "%d would-trip(s); pending %s", cycle.mode, elapsed, len(cycle.results), compared, taken, len(skipped),
                 f" ({', '.join(skipped)})" if skipped else "", trips,
                 ", ".join(f"{k.replace('_', ' ')} {totals[k]}" for k in FAILING))
 
@@ -455,13 +520,16 @@ def push_plans(cycle: Cycle, elapsed: float) -> None:
     metrics._push("\n".join(lines), OK_JOB)
 
 
-def run(free: Callable[[], bool]) -> str:
+def run(free: Callable[[], bool], hold: Callable[[], contextlib.AbstractContextManager] | None = None) -> str:
     """Run one cycle; returns its outcome (``off`` when ``PLAYLIST_SYNC`` is).
     *free*: whether the ``pipeline`` slot is free, probed at the start and the
-    end.  Never raises: a failure is the ``error`` outcome, logged."""
+    end.  *hold*: holds the ``pipeline`` slot for a cutover, raising
+    :class:`playlist_cutover.SlotBusy` when it stays taken; without it no
+    playlist is cut over.  Never raises: a failure is the ``error`` outcome, logged."""
     start = time.monotonic()
     try:
-        if mode() == OFF:
+        sync_mode = mode()
+        if sync_mode == OFF:
             logger.debug("[SYNC] off (%s)", MODE_ENV)
             return OFF
         if not free():
@@ -471,7 +539,7 @@ def run(free: Callable[[], bool]) -> str:
             logger.info("[SYNC] skipped: Navidrome is scanning")
             outcome = SCANNING
         else:
-            cycle = read()
+            cycle = read(sync_mode)
             if not any(r.plan for r in cycle.results) and any(r.skipped == FAILED for r in cycle.results):
                 raise RuntimeError("no covered playlist could be read")
             if navidrome.scanning():
@@ -481,6 +549,13 @@ def run(free: Callable[[], bool]) -> str:
                 logger.info("[SYNC] discarded: a fetch or a scan started during the cycle")
                 outcome = BUSY
             else:
+                if sync_mode == NAVIDROME and cycle.twoway:
+                    if hold is None:
+                        logger.warning("[SYNC] no pipeline slot to hold: no playlist is cut over")
+                    else:
+                        from music_scan import playlist_cutover  # noqa: PLC0415
+
+                        playlist_cutover.attempt(cycle, hold)
                 commit(cycle)
                 elapsed = time.monotonic() - start
                 report(cycle, elapsed)
