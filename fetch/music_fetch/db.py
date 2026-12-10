@@ -481,6 +481,22 @@ MIGRATIONS: list[str] = [
     """
     DELETE FROM playlist_sync;
     """,
+    # 26: the two-way sync's binding (homelab#2361, phase 4).  A playlist the sync has cut
+    # over is bound to the Navidrome playlist it created, by that playlist's ID (null until
+    # it is created): state 'cutting' while the cutover runs, 'bound' from its end, when
+    # bound_at is stamped.  A bound row outlives the playlist's coverage and drops only its
+    # snapshot, so snapshot_at goes nullable: null is a row without a snapshot (an empty
+    # snapshot is a stamped row with no item rows).  Additive: an older image ignores the
+    # columns, and no row has a state until phase 4's cutover runs.
+    """
+    ALTER TABLE playlist_sync
+        ALTER COLUMN snapshot_at DROP NOT NULL,
+        ADD COLUMN navidrome_id text,
+        ADD COLUMN bound_at timestamptz,
+        ADD COLUMN state text CHECK (state IN ('cutting', 'bound')),
+        ADD CONSTRAINT playlist_sync_bound_check
+            CHECK (state IS DISTINCT FROM 'bound' OR (navidrome_id IS NOT NULL AND bound_at IS NOT NULL));
+    """,
 ]
 
 

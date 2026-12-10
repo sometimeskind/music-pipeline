@@ -44,8 +44,12 @@ def _failure(exc: Exception) -> str:
     return type(exc).__name__ + (f" (HTTP {status})" if status else "")
 
 
-def subsonic(method: str, **params) -> dict:
+def subsonic(method: str, /, *, post: bool = False, **params) -> dict:
     """GET Subsonic API *method* with token auth; return its ``subsonic-response``.
+    With *post*, the parameters go in a form body instead of the URL: Navidrome
+    reads a POST form as the query (``postFormToQueryParams``, up to 10 MB, both
+    0.64.2 and 0.65.0), so a long list (a playlist's ``songId``) needs no huge
+    URL.  A list value is sent as the parameter repeated.
 
     Raises RuntimeError when NAVIDROME_URL is unset or credentials are missing,
     or when the request or Navidrome fails.  The password never goes into the
@@ -70,7 +74,10 @@ def subsonic(method: str, **params) -> dict:
         **params,
     }
     try:
-        resp = requests.get(f"{url}/rest/{method}", params=query, timeout=10)
+        if post:
+            resp = requests.post(f"{url}/rest/{method}", data=query, timeout=30)
+        else:
+            resp = requests.get(f"{url}/rest/{method}", params=query, timeout=10)
         resp.raise_for_status()
         body = resp.json().get("subsonic-response", {})
     except (requests.RequestException, ValueError) as exc:
@@ -238,3 +245,108 @@ def playlist_tracks(url: str, headers: dict[str, str], playlist_id: str, page: i
     if len(tracks) != total:
         raise RuntimeError(f"Navidrome playlist {playlist_id}: read {len(tracks)} of {total} tracks")
     return tracks
+
+
+# The write side of the two-way sync (homelab#2361, phase 4), read against Navidrome
+# 0.65.0's source (and 0.64.2's where it differs: :func:`remove_tracks`).  Nothing calls
+# these yet: phase 4's cutover (create) and mixed-mode writes (add, remove) will.
+
+# Songs a path lookup reads: its filter is a prefix match, so a few more than one.
+SONG_MATCHES = 50
+
+
+def songs_at(url: str, headers: dict[str, str], rel: str) -> list[dict]:
+    """The songs whose path starts with *rel* (``GET /api/song?path=``).
+
+    The native ``path`` filter is ``LIKE '<rel>%'`` on the song's path relative to
+    its library (``startsWithFilter("media_file.path")``): a prefix, not ASCII
+    case-sensitive (SQLite's LIKE), and ``%`` or ``_`` in *rel* match more.  The
+    caller compares each row's path itself (:func:`song_for`).  Raises
+    RuntimeError when they can't be read."""
+    params = {"path": rel, "_start": 0, "_end": SONG_MATCHES}
+    try:
+        resp = requests.get(f"{url}/api/song", headers=headers, params=params, timeout=30)
+        resp.raise_for_status()
+        return resp.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise RuntimeError(f"Could not look a song up by path: {_failure(exc)}") from None
+
+
+def song_for(url: str, headers: dict[str, str], path: Path, nd_music: PurePosixPath, music: Path) -> str | None:
+    """The Navidrome song (media file ID) at pipeline *path*, or None when Navidrome
+    holds none there yet: a new download has no song until Navidrome has scanned it.
+
+    *path* is looked up relative to the pipeline's music folder *music*, which is
+    Navidrome's *nd_music* and its library's root (``ND_MUSICFOLDER``), and only a
+    row whose ``libraryPath`` joined with its ``path``, mapped back the same way, is
+    exactly *path* counts (the filter's matches are wider: :func:`songs_at`).  A
+    ``missing`` song doesn't count.  Two songs at one path (two libraries on one
+    folder) are None too, with a warning: neither is decided.  Raises RuntimeError
+    when Navidrome can't be read."""
+    try:
+        rel = path.relative_to(music)
+    except ValueError:
+        return None
+    hits = []
+    for row in songs_at(url, headers, str(PurePosixPath(rel))):
+        full = PurePosixPath(row.get("libraryPath") or "/") / (row.get("path") or "")
+        try:
+            mapped = music / full.relative_to(nd_music)
+        except ValueError:
+            continue
+        if mapped == path and not row.get("missing") and row.get("id"):
+            hits.append(row["id"])
+    if len(hits) > 1:
+        logger.warning("[NAVIDROME] %d songs at %s; none is taken", len(hits), rel)
+        return None
+    return hits[0] if hits else None
+
+
+def create_playlist(name: str, song_ids: list[str]) -> str:
+    """Create a playlist named *name* holding *song_ids* in order (Subsonic
+    ``createPlaylist``, POSTed: :func:`subsonic`), owned by ``NAVIDROME_USER``;
+    return its ID.
+
+    Such a playlist has no path and ``sync`` off, so its owner may edit its tracks
+    (``Playlist.TracksEditable``) and Subsonic reads it ``readonly: false`` for its
+    owner, where a playlist imported from a ``.m3u`` reads true.  Raises
+    RuntimeError when the request fails or the answer names no playlist."""
+    body = subsonic("createPlaylist", post=True, name=name, songId=list(song_ids))
+    playlist_id = (body.get("playlist") or {}).get("id")
+    if not playlist_id:
+        raise RuntimeError("Navidrome createPlaylist returned no playlist ID")
+    return playlist_id
+
+
+def add_tracks(url: str, headers: dict[str, str], playlist_id: str, song_ids: list[str]) -> int:
+    """Append *song_ids* to playlist *playlist_id*, in order (``POST
+    /api/playlist/{id}/tracks`` with ``{"ids": [...]}``); return how many Navidrome
+    added.  Raises RuntimeError when the request fails, the playlist isn't its
+    owner's to edit, or the answer has no count."""
+    try:
+        resp = requests.post(f"{url}/api/playlist/{playlist_id}/tracks", headers=headers,
+                             json={"ids": list(song_ids)}, timeout=30)
+        resp.raise_for_status()
+        return int(resp.json()["added"])
+    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f"Could not add to Navidrome playlist {playlist_id}: {_failure(exc)}") from None
+
+
+def remove_tracks(url: str, headers: dict[str, str], playlist_id: str, positions: list[str]) -> None:
+    """Remove the rows at *positions* from playlist *playlist_id* (``DELETE
+    /api/playlist/{id}/tracks?id=…``), in one request.
+
+    A position is a track row's ``id`` as :func:`playlist_tracks` reads it, not
+    its index: Navidrome deletes the named rows and then renumbers, so one request
+    removes them all whatever their order.  Subsonic ``updatePlaylist`` is not
+    used: its ``songIndexToRemove`` counted every row in 0.64.2 but only the rows
+    not ``missing`` in 0.65.0, so the same index removes another track across the
+    upgrade.  The positions are only good until the playlist changes: read it
+    right before.  Raises RuntimeError when the request fails."""
+    if not positions:
+        return
+    try:
+        requests.delete(f"{url}/api/playlist/{playlist_id}/tracks", headers=headers,
+                        params={"id": list(positions)}, timeout=30).raise_for_status()
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Could not remove from Navidrome playlist {playlist_id}: {_failure(exc)}") from None

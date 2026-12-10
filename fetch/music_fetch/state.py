@@ -425,15 +425,18 @@ def remove_store(conn: psycopg.Connection, playlist: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Two-way playlist sync (homelab#2361, migration 24)
+# Two-way playlist sync (homelab#2361, migrations 24 and 26)
 # ---------------------------------------------------------------------------
 
 
 def load_snapshots(conn: psycopg.Connection) -> dict[str, list[tuple[int, str | None]]]:
     """Every playlist's sync snapshot, by name: ``(item, song)`` pairs, by item.
-    A playlist with a row and no pairs has an empty snapshot; one without a row has none."""
+    A playlist whose row is stamped (``snapshot_at``) and has no pairs has an empty
+    snapshot; one without a row, or whose row isn't stamped (a binding whose snapshot
+    was dropped, migration 26), has none."""
     out: dict[str, list[tuple[int, str | None]]] = {
-        playlist: [] for (playlist,) in conn.execute("SELECT playlist FROM playlist_sync ORDER BY playlist")}
+        playlist: [] for (playlist,) in conn.execute(
+            "SELECT playlist FROM playlist_sync WHERE snapshot_at IS NOT NULL ORDER BY playlist")}
     for playlist, item, song in conn.execute(
             "SELECT playlist, item, song FROM playlist_sync_snapshot ORDER BY playlist, item"):
         out[playlist].append((item, song))
@@ -452,8 +455,36 @@ def save_snapshot(conn: psycopg.Connection, playlist: str, held: Iterable[tuple[
 
 
 def drop_snapshots(conn: psycopg.Connection, playlists: Iterable[str]) -> None:
-    """Delete the sync state of *playlists*, their snapshot rows with it."""
-    conn.execute("DELETE FROM playlist_sync WHERE playlist = ANY(%s)", (list(playlists),))
+    """Delete the snapshots of *playlists*.  An unbound playlist's sync state goes
+    whole.  A bound one (any :class:`Binding` state) keeps its row and binding and
+    loses only the snapshot: its Navidrome playlist stays where the cutover put it,
+    and regen must not write its ``.m3u`` back beside it (homelab#2361, phase 4)."""
+    names = list(playlists)
+    with conn.transaction():
+        conn.execute("DELETE FROM playlist_sync WHERE playlist = ANY(%s) AND state IS NULL", (names,))
+        conn.execute("DELETE FROM playlist_sync_snapshot WHERE playlist = ANY(%s)", (names,))
+        conn.execute("UPDATE playlist_sync SET snapshot_at = NULL WHERE playlist = ANY(%s)", (names,))
+
+
+# The binding's states (migration 26): the cutover is running, or it has finished.
+CUTTING, BOUND = "cutting", "bound"
+
+
+@dataclasses.dataclass(frozen=True)
+class Binding:
+    """A playlist the two-way sync has cut over (or is cutting over) to a Navidrome
+    playlist of its own: that playlist's ID (None until it is created), the
+    binding's *state* (:data:`CUTTING` or :data:`BOUND`), and when it was bound."""
+
+    navidrome_id: str | None
+    state: str
+    bound_at: datetime | None = None
+
+
+def load_bindings(conn: psycopg.Connection) -> dict[str, Binding]:
+    """Every playlist's binding, by name.  A playlist without one isn't in it."""
+    return {playlist: Binding(navidrome_id, st, bound_at) for playlist, navidrome_id, st, bound_at in conn.execute(
+        "SELECT playlist, navidrome_id, state, bound_at FROM playlist_sync WHERE state IS NOT NULL ORDER BY playlist")}
 
 
 # ---------------------------------------------------------------------------

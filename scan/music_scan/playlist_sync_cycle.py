@@ -19,7 +19,8 @@ local entry's is its own item while that is in the library.  A Spotify entry
 with no track ID (entry key ``url:``) is not playable (rule 3).  The Navidrome
 playlist is the one imported from the playlist's ``.m3u`` (matched by file
 path, never by name; of two imported from one file, the first with sync on,
-with a warning), read through the native API.  A track's song is its row's
+with a warning), read through the native API; a bound playlist's (below) is
+the one its binding names, by ID.  A track's song is its row's
 ``mediaFileId``, never its ``id`` (the row's position), and its item the beets
 item at its path, Navidrome's music folder swapped for the pipeline's.
 Paths are compared the way Navidrome matches a ``.m3u`` line to its files
@@ -42,12 +43,21 @@ playlist's ``updatedAt`` (written and not re-imported yet: Navidrome stamps
 ``.m3u``'s and a track downloaded since would read as an add), or reading it
 failed.  A missing store is the ``no_store`` would-trip (the merge core's).
 
+**Bindings** (``playlist_sync``, migration 26; phase 4).  A playlist the
+cutover has bound is read by its binding's ``navidrome_id``, never by path, so
+none of the import's skips apply to it (its playlist has no ``.m3u`` and sync
+off).  When that playlist is gone from Navidrome it is skipped
+(``bound_playlist_missing``) and logged at ERROR every cycle: the cycle never
+re-creates it.  One whose cutover is still running is skipped (``cutting``):
+the cutover finishes it.  Nothing binds a playlist yet.
+
 **Snapshots** (``playlist_sync``, migration 24).  The first cycle that reads
 a playlist takes its snapshot; a dry run never advances one, so pending is
 what the first ``on`` cycle would do.  The snapshot of a playlist that left
 the coverage by ``playlists.conf`` (removed, or flagged ``oneway``, ``nosync``
 or ``album``) is dropped, so one that comes back is taken afresh rather than
-diffed against a stale one.  Narrowing by ``PLAYLIST_SYNC_PLAYLISTS`` drops
+diffed against a stale one; a bound playlist's binding stays, and only its
+snapshot goes.  Narrowing by ``PLAYLIST_SYNC_PLAYLISTS`` drops
 nothing.  Snapshots are written only once the cycle has passed its end checks.
 
 **Report.**  Per compared playlist a ``[SYNC-DRY]`` line with
@@ -100,6 +110,7 @@ OK, BUSY, SCANNING, ERROR = "ok", "busy", "scanning", "error"
 OUTCOMES = (OK, BUSY, SCANNING, ERROR)
 # Why a covered playlist was left out of a cycle.
 NO_NAVIDROME, SYNC_OFF, M3U_NEWER, FAILED = "no_navidrome_playlist", "navidrome_sync_off", "m3u_newer", "failed"
+BOUND_MISSING, CUTTING = "bound_playlist_missing", "cutting"
 # Breaker rules, for the would-trip series.
 RULES = (playlist_sync.NO_STORE, playlist_sync.EMPTY, playlist_sync.WRITES, playlist_sync.DELETES)
 # The pending kinds the phase-2 done-when needs at zero; the others are reported only.
@@ -143,6 +154,8 @@ class Cycle:
     results: list[Result]
     # Snapshots of playlists that left the coverage, with why.
     orphans: dict[str, str]
+    # The playlists with a binding (cutting or bound).
+    bound: frozenset[str] = frozenset()
     user: str = ""
     labels: Mapping[int, str] = dataclasses.field(default_factory=dict)
 
@@ -281,9 +294,12 @@ def read() -> Cycle:
     conf = config.load_playlists()
     covered, excluded = coverage(conf, _only())
     headers = navidrome._login(url, user, password)
-    found = playlist_shadow._nd_playlists(navidrome.list_playlists(url, headers), nd_dir, tag="SYNC")
+    listing = navidrome.list_playlists(url, headers)
+    by_id = {pls.get("id"): pls for pls in listing}
+    found = playlist_shadow._nd_playlists(listing, nd_dir, tag="SYNC")
     with state.session() as conn:
         snapshots = state.load_snapshots(conn)
+        bindings = state.load_bindings(conn)
     in_conf = {pl.name for pl in conf}
     orphans = {n: excluded.get(n, "not in playlists.conf") for n in snapshots if n not in in_conf or n in excluded}
 
@@ -297,13 +313,26 @@ def read() -> Cycle:
         items = {item.id for item in all_items}
         labels = {item.id: _label(item) for item in all_items}
         for name in covered:
-            pls = found.get(name)
-            if pls is None:
-                results.append(Result(name, skipped=NO_NAVIDROME))
+            binding = bindings.get(name)
+            if binding is not None and binding.state != state.BOUND:
+                logger.info("[SYNC] %s: its cutover is running; skipped this cycle", name)
+                results.append(Result(name, skipped=CUTTING))
                 continue
-            if not pls.get("sync"):
-                results.append(Result(name, skipped=SYNC_OFF))
-                continue
+            if binding is not None:
+                pls = by_id.get(binding.navidrome_id)
+                if pls is None:
+                    logger.error("[SYNC] %s: its bound Navidrome playlist %s is gone; skipped, and never re-created",
+                                 name, binding.navidrome_id)
+                    results.append(Result(name, skipped=BOUND_MISSING))
+                    continue
+            else:
+                pls = found.get(name)
+                if pls is None:
+                    results.append(Result(name, skipped=NO_NAVIDROME))
+                    continue
+                if not pls.get("sync"):
+                    results.append(Result(name, skipped=SYNC_OFF))
+                    continue
             try:
                 playlist = store.load(name)
                 entries = None if playlist is None else entries_of(name, playlist, library, by_album, stamps, items)
@@ -313,7 +342,8 @@ def read() -> Cycle:
                                for r in navidrome.playlist_tracks(url, headers, pls["id"])]
                 tracks = [t for t, _ in read_tracks]
                 # After the read: a .m3u written meanwhile is newer than the listing's updatedAt too.
-                if m3u_newer(name, pls):
+                # A bound playlist has no .m3u: regen writes none for it.
+                if binding is None and m3u_newer(name, pls):
                     results.append(Result(name, skipped=M3U_NEWER))
                     continue
             except Exception:
@@ -325,7 +355,7 @@ def read() -> Cycle:
                                   view=len(playlist_sync.view_of(entries or [])), tracks=len(tracks),
                                   ambiguous=sum(a for _, a in read_tracks),
                                   owner=pls.get("ownerName") or ""))
-    return Cycle(results, orphans, user, labels)
+    return Cycle(results, orphans, frozenset(bindings), user, labels)
 
 
 def commit(cycle: Cycle) -> None:
@@ -350,7 +380,8 @@ def _items(kind: str, name: str, items: Sequence[int], labels: Mapping[int, str]
 def report(cycle: Cycle, elapsed: float) -> None:
     """Log the cycle's ``[SYNC-DRY]`` and ``[SYNC]`` lines."""
     for name, why in sorted(cycle.orphans.items()):
-        logger.info("[SYNC] %s: snapshot dropped, the playlist left the sync (%s)", name, why)
+        logger.info("[SYNC] %s: snapshot dropped%s, the playlist left the sync (%s)", name,
+                    ", binding kept" if name in cycle.bound else "", why)
     totals: Counter = Counter()
     taken = trips = 0
     for r in cycle.results:
