@@ -111,6 +111,32 @@ def test_a_newcomer_merges_into_the_row_already_keyed():
     assert report.rekeyed == []
 
 
+def test_a_survivor_with_no_credit_takes_the_absorbed_records_credit():
+    """homelab#3878: a request's MusicBrainz credit (``artists``, ``artists_of``)
+    is not lost when its record merges into one that has none."""
+    requested = _rec("sp1", artists=["Band", "Friend"], artists_of=RG)
+    held = _rec("sp2", status="imported")
+    rows = state.AlbumRows(albums={"sp1": requested, "sp2": held})
+    resolve.resolve(rows, {"sp1": _cached(RG), "sp2": _cached(RG)}, {})
+    assert list(rows.albums) == ["sp2"]
+    merged = rows.albums["sp2"]
+    assert (merged.get("artists"), merged.get("artists_of")) == (["Band", "Friend"], RG)
+
+
+def test_a_survivors_own_credit_wins_over_the_absorbed_records_whole():
+    """homelab#3878: the survivor's credit stands, and the two fields go
+    together: one it has keeps the other record's out."""
+    survivor = _rec("sp2", artists=["Artist"], artists_of="sp2")
+    resolve.merge_into(survivor, _rec("sp1", artists=["Band", "Friend"], artists_of=RG))
+    assert (survivor["artists"], survivor["artists_of"]) == (["Artist"], "sp2")
+    read_none = _rec("sp2", artists=[], artists_of="sp2")  # its Spotify album was read and credited nobody
+    resolve.merge_into(read_none, _rec("sp1", artists=["Band", "Friend"], artists_of=RG))
+    assert (read_none["artists"], read_none["artists_of"]) == ([], "sp2")
+    bare = _rec("sp2")
+    resolve.merge_into(bare, _rec("sp1"))
+    assert "artists" not in bare and "artists_of" not in bare
+
+
 def test_no_merge_mid_import():
     keyed = {**_rec("sp1", status="grabbed"), "release_group": RG, "unresolved": None}
     rows = state.AlbumRows(albums={"sp1": keyed, "sp2": _rec("sp2")})

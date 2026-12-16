@@ -28,7 +28,9 @@ of them is grabbed or importing, none of them merges and the newcomers stay
 the release group, else the one furthest along (:data:`STATUS_RANK`).  It
 keeps its own fields, and takes the others' Spotify IDs, playlists' tracks
 and blocklisted releases, the higher attempt count and the strongest origin
-(an album playlist's, then a request's, then wants, then library).
+(an album playlist's, then a request's, then wants, then library).  An artist
+credit (``artists`` and ``artists_of``) it takes whole, and only when it has
+none of its own (homelab#3878).
 
 When both had imported, the survivor holds two releases' items once the scan
 restamps the absorbed record's: the scan's
@@ -93,6 +95,8 @@ CONFLICT_ONCE_HOURS = 24
 # Set on a keyed record by an import that names its release (albums.complete):
 # the next pass judges its release group again (homelab#2691).
 REGROUP = "regroup"
+# An album's artist credit and where it was read (albums.credits_due, homelab#2783): a pair.
+CREDIT_FIELDS = ("artists", "artists_of")
 
 
 def library_groups(db_path: Path) -> dict[str, set[str]]:
@@ -221,7 +225,8 @@ def _track_id(track: list) -> object:
 
 def merge_into(survivor: dict, other: Mapping) -> None:
     """Fold *other*'s Spotify IDs, names, playlists' tracks, blocklist (its hand
-    entries too), attempts and origin into *survivor*."""
+    entries too), attempts and origin into *survivor*, and its artist credit
+    (:data:`CREDIT_FIELDS`) when *survivor* has none."""
     survivor["spotify_album_ids"] = _union(survivor.get("spotify_album_ids"), other.get("spotify_album_ids"))
     survivor["names"] = _union(survivor.get("names"), other.get("names"))
     playlists = survivor.setdefault("playlists", {})
@@ -236,6 +241,9 @@ def merge_into(survivor: dict, other: Mapping) -> None:
         survivor[blocklist.HAND_FIELD] = {**other[blocklist.HAND_FIELD], **(survivor.get(blocklist.HAND_FIELD) or {})}
     if other.get("attempts"):
         survivor["attempts"] = max(survivor.get("attempts") or 0, other["attempts"])
+    if not any(survivor.get(f) for f in CREDIT_FIELDS) and any(other.get(f) for f in CREDIT_FIELDS):
+        # The survivor's credit wins; the other's fills a gap, both fields together (homelab#3878).
+        survivor.update({f: other[f] for f in CREDIT_FIELDS if f in other})
     origin = min((survivor.get("origin") or state.ALBUM, other.get("origin") or state.ALBUM), key=ORIGIN_RANK.get)
     if origin == state.ALBUM:
         survivor.pop("origin", None)
