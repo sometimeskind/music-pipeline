@@ -10,10 +10,17 @@ import pytest
 
 # Prefect runs tasks and flows directly when called without a live server.
 # Use the test harness so state writes go to an in-memory SQLite backend.
+# The harness starts a Prefect server and by default gives it 30 s; on a slower
+# host (pilot) that start takes longer, so every test here errored at setup. The
+# timeout is set here, where the test lives, and nothing patches it at run time
+# (homelab#3098).
+PREFECT_SERVER_STARTUP_TIMEOUT = 240
+
+
 @pytest.fixture(autouse=True, scope="module")
 def prefect_test_env():
     from prefect.testing.utilities import prefect_test_harness
-    with prefect_test_harness():
+    with prefect_test_harness(server_startup_timeout=PREFECT_SERVER_STARTUP_TIMEOUT):
         yield
 
 
