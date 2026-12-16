@@ -74,6 +74,49 @@ def test_startup_scan_runs_after_resume_and_the_watcher_before_serve(monkeypatch
         "music-playlist-sync/music-playlist-sync", "music-scan/music-scan"]
 
 
+def test_the_playlist_sync_never_starts_with_an_album_tick(monkeypatch):
+    """homelab#3051: both schedules were anchored a minute after start, so every
+    album tick (1800 s) started in the same second as a sync cycle (300 s), and
+    the two reads of the library together took the pod's memory up by 1.6 GB.
+    The sync now runs half a cycle off the tick: at least 2 minutes either side."""
+    from unittest.mock import MagicMock, patch
+
+    from music_service import cli
+
+    for var in ("SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET", "API_BEARER_TOKEN"):
+        monkeypatch.setenv(var, "x")
+    monkeypatch.delenv("MUSIC_LOCKS_HELD", raising=False)
+    monkeypatch.delenv("ALBUM_POLL_SECONDS", raising=False)
+    monkeypatch.setenv("PLAYLIST_SYNC", "dry-run")
+    real = cli.interval_schedule
+    made = []
+
+    def record(*args, **kwargs):
+        made.append(real(*args, **kwargs))
+        return made[-1]
+
+    with patch("music_fetch.albums.park_interrupted_imports"), \
+         patch.object(cli, "resume_asis_staging"), \
+         patch("music_service.api.create_app"), \
+         patch("music_service.mcp_jobs.JobQueue"), \
+         patch.object(cli, "make_api_server"), \
+         patch.object(cli, "_start_file_watcher", return_value=MagicMock()), \
+         patch("music_service.prefect_client.ensure_concurrency_limits"), \
+         patch.object(cli, "cancel_orphaned_runs"), \
+         patch.object(cli, "schedule_startup_scan"), \
+         patch.object(cli, "interval_schedule", side_effect=record), \
+         patch("prefect.serve"):
+        cli.main()
+
+    tick, sync = made  # music-albums, then music-playlist-sync
+    start = datetime.now(timezone.utc) + timedelta(seconds=5)
+    ticks = _server_dates(tick, start, n=4)
+    syncs = _server_dates(sync, start, n=26)  # past the fourth tick
+    assert syncs[-1] > ticks[-1]
+    gap = min(abs(t - s) for t in ticks for s in syncs)
+    assert gap >= timedelta(seconds=120), f"a sync cycle starts {gap} from an album tick"
+
+
 def test_resume_asis_staging_moves_the_staged_files_back_and_logs_counts(tmp_path, monkeypatch, caplog):
     """homelab#2763: counts only, never a path or a title."""
     from music_scan import scan
