@@ -57,12 +57,20 @@ def _deadline_reached(elapsed: float, timeout: int | None) -> bool:
 
 
 def classify_failure(error_msg: str) -> str:
-    """Map a spotdl error message to a short Prometheus label string."""
+    """Map a spotdl error message to a short Prometheus label string.
+
+    yt-dlp's age gate ("Sign in to confirm your age") opens with the same words as the
+    bot check and also points at --cookies, but it fails one video, not the session: it
+    is ``age_restricted``, checked before ``auth_youtube``, and is no cookie sign
+    (homelab#3923).
+    """
     msg = error_msg.lower()
     if "spotify rate-limited" in msg:
         return "spotify_rate_limited"
     if re.search(r"spotifyerror|invalid credentials", msg):
         return "auth_spotify"
+    if "sign in to confirm your age" in msg:
+        return "age_restricted"
     if re.search(r"http error 403|sign in to confirm|cookies", msg):
         return "auth_youtube"
     if re.search(r"429|too many requests", msg):
