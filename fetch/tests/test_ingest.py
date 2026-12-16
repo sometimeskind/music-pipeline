@@ -579,6 +579,15 @@ def test_cookies_expired_set_from_bot_check_track_failure(tmp_path: Path) -> Non
     assert metrics.cookies_expired is True
 
 
+def test_cookies_expired_heuristic_still_fires_when_every_track_is_age_gated(tmp_path: Path) -> None:
+    """age_restricted is no cookie sign per track, but the all-failed safety net still counts it (homelab#3923)."""
+    metrics = _run_sync_playlists(tmp_path, [
+        SyncResult(set(), 3, 0, 0, 3, {f"https://open.spotify.com/track/{i}": _AGE_REASON for i in range(3)}),
+    ])
+
+    assert metrics.cookies_expired is True
+
+
 def test_cookies_expired_heuristic_all_attempted_failed(tmp_path: Path, caplog) -> None:
     """Safety net: attempted > 0, downloaded == 0, failed == attempted flags cookies even without a 403."""
     import logging
