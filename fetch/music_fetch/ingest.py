@@ -480,6 +480,9 @@ def sync_playlists(
 def _flag_expired_cookies_from_failures(fail_reasons: dict[str, str], playlist: str, metrics: IngestMetrics) -> None:
     """Set ``cookies_expired`` when a per-track [FAIL] reason classifies as auth_youtube (issue #159).
 
+    An age-gated track (``age_restricted``) is not one: it says nothing about the cookies
+    (homelab#3923).
+
     Per-track download failures never raise — spotdl wraps them and the sync completes —
     so the ``except`` path above never sees a 403 on the media URL.  A 403 is only
     evidence of expired cookies when a cookie file is actually in use.  Logs one WARNING
