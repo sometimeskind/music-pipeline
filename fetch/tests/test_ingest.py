@@ -33,8 +33,16 @@ def _seed_albums(records: dict) -> None:
         ("SpotifyError: invalid credentials", "auth_spotify"),
         ("Invalid Credentials provided", "auth_spotify"),
         ("HTTP Error 403: Forbidden", "auth_youtube"),
-        ("Sign in to confirm your age", "auth_youtube"),
+        ("Sign in to confirm you're not a bot", "auth_youtube"),
+        ("Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.",
+         "auth_youtube"),
+        ("The provided YouTube account cookies are no longer valid", "auth_youtube"),
         ("cookies are required", "auth_youtube"),
+        # yt-dlp's age gate opens with the same words as the bot check and also points at
+        # --cookies, but says nothing about the cookies' state (homelab#3923).
+        ("Sign in to confirm your age", "age_restricted"),
+        ("Sign in to confirm your age. This video may be inappropriate for some users. "
+         "Use --cookies-from-browser or --cookies for the authentication.", "age_restricted"),
         ("Spotify rate-limited: Retry-After 62939s, until 2026-10-05 03:00:00 UTC", "spotify_rate_limited"),
         ("429 Too Many Requests", "rate_limited"),
         ("too many requests, back off", "rate_limited"),
@@ -438,6 +446,16 @@ _403_REASON = (
     "HTTPError: HTTP Error 403: Forbidden)"
 )
 _OTHER_REASON = "AudioProviderError: YT-DLP download error - https://music.youtube.com/watch?v=abc"
+_AGE_REASON = (
+    "AudioProviderError: YT-DLP download error - https://music.youtube.com/watch?v=abc "
+    "(caused by DownloadError: ERROR: [youtube] abc: Sign in to confirm your age. This video may be "
+    "inappropriate for some users. Use --cookies-from-browser or --cookies for the authentication.)"
+)
+_BOT_REASON = (
+    "AudioProviderError: YT-DLP download error - https://music.youtube.com/watch?v=abc "
+    "(caused by DownloadError: ERROR: [youtube] abc: Sign in to confirm you’re not a bot. "
+    "Use --cookies-from-browser or --cookies for the authentication.)"
+)
 
 
 def _run_sync_playlists(tmp_path: Path, results: list, cookie_file_exists: bool = True):
@@ -528,6 +546,37 @@ def test_cookies_expired_not_set_for_non_auth_failure(tmp_path: Path) -> None:
     ])
 
     assert metrics.cookies_expired is False
+
+
+def test_cookies_expired_not_set_for_age_restricted_track(tmp_path: Path, caplog) -> None:
+    """One age-restricted track failing is not a sign of expired cookies (homelab#3923).
+
+    yt-dlp's age gate opens with the same "Sign in to confirm" as the bot check, but it
+    fails one video, not the session: the run's only [FAIL] being an age gate leaves the
+    gauge at 0 and logs no cookie warning.
+    """
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="music_fetch.ingest"):
+        metrics = _run_sync_playlists(tmp_path, [
+            SyncResult(set(), 3, 2, 0, 1, {"https://open.spotify.com/track/1": _AGE_REASON}),
+        ])
+
+    assert metrics.cookies_expired is False
+    assert metrics.success is True
+    assert not [r for r in caplog.records if r.levelno == logging.WARNING and "cookies" in r.getMessage().lower()]
+
+
+def test_cookies_expired_set_from_bot_check_track_failure(tmp_path: Path) -> None:
+    """The bot-check sign-in message is still a cookie sign, beside an age-gated track (homelab#3923)."""
+    metrics = _run_sync_playlists(tmp_path, [
+        SyncResult(set(), 4, 2, 0, 2, {
+            "https://open.spotify.com/track/1": _AGE_REASON,
+            "https://open.spotify.com/track/2": _BOT_REASON,
+        }),
+    ])
+
+    assert metrics.cookies_expired is True
 
 
 def test_cookies_expired_heuristic_all_attempted_failed(tmp_path: Path, caplog) -> None:
