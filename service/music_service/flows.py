@@ -721,16 +721,28 @@ class _TickLibrary:
     ``have``'s own read was dropped before; the next hook that asks reads
     the library again.  The tick's own writes (``have``'s links, the
     AcoustID fill) change the shared items in place and store them, so a
-    later hook sees them as a read of its own would have."""
+    later hook sees them as a read of its own would have.
 
-    def __init__(self, lib) -> None:
+    The tick reads by ranges of IDs (*batched*, ``all_items_in_batches``):
+    one query held its whole result beside the items built from it, and
+    SQLite's read lock for as long beside a scan's imports (homelab#2665).
+    On the live-sized synthetic library of music-pipeline#546 that took the
+    tick's peak from 532 to 490 MB above the process's.  The ranges are not
+    one consistent state: an item an import adds while they're read has an
+    ID past the last range and waits for the next tick, and one retired or
+    retagged meanwhile is seen as it was or as it is.  Without *batched*
+    (the hooks made on their own, for an album import) it is one query."""
+
+    def __init__(self, lib, batched: bool = False) -> None:
         self.lib = lib
+        self._batched = batched
         self._items: list | None = None
         self._built: dict[str, object] = {}
 
     def items(self) -> list:
         if self._items is None:
-            self._items = list(self.lib.all_items())
+            read = self.lib.all_items_in_batches if self._batched else self.lib.all_items
+            self._items = list(read())
         return self._items
 
     def get(self, name: str, build):
@@ -1110,8 +1122,8 @@ def album_tick_task(settings) -> None:
     # One rate-limited MusicBrainz for the request fallback and Later's automatic requests (homelab#2535).
     musicbrainz = album_requests.musicbrainz()
     with MusicLibrary(scan.LIBRARY_DB) as lib:
-        # One read of the library for every hook (homelab#3051).
-        shared = _TickLibrary(lib)
+        # One read of the library for every hook, by ranges of IDs (homelab#3051).
+        shared = _TickLibrary(lib, batched=True)
         have, missing, complete = _album_library_hooks(lib, shared)
         albums.tick(
             playlists,
