@@ -14,6 +14,7 @@ from music_scan.backfill import (
     report_albums,
     run,
     run_albums,
+    settled_entries,
     store_changed,
     unlink_wrong,
 )
@@ -370,6 +371,18 @@ def test_albums_apply_writes_ids_only_and_a_second_run_finds_nothing() -> None:
     assert kind == "id_linked" and kw["source"] == "backfill" and kw["item_id"] == 21317
     assert kw["data"]["linked"] == [{"item_id": 21317, "song_id": "3vMrcGW4o35zY6vXjWb1p7", "via": "number"}]
     assert plan_album_ids([item], records, lambda _: None).links == []
+
+
+def test_settled_entries_are_the_settled_reasons_only() -> None:
+    """homelab#2703: another ISRC (read with no lookup) and no item settle an
+    entry; a near-miss ISRC doesn't, nor an ID another record still links."""
+    other = _usenet(1, "One", 1, "10", isrc="USUG12402418")
+    near = _usenet(2, "Two", 2, "10", isrc="GBALZ0500226")
+    linkable = _usenet(3, "Three", 3, "11")
+    records = {"10": _record(["One", "A", "S1", "USUG12402405", 1, 1], ["Two", "A", "S2", "GBLAZ0500226", 1, 2],
+                             ["Gone", "A", "S4", None, 1, 9], ["Three", "A", "S3", None, 1, 7]),
+               "11": _record(["Three", "A", "S3", None, 1, 3])}
+    assert settled_entries([other, near, linkable], records) == {"S1", "S4"}
 
 
 def test_albums_report_lists_each_link_and_gap_and_the_totals(caplog) -> None:

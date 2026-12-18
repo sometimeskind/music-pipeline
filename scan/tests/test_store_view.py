@@ -260,7 +260,7 @@ def test_regen_records_the_empty_slots(env) -> None:
 
     with state.session() as conn:
         report = state.get(conn, state.EMPTY_SLOTS)
-    assert report["playlists"]["full"] == {"total": 0, "entries": []}
+    assert report["playlists"]["full"] == {"total": 0, "settled": 0, "entries": []}
     assert report["playlists"]["pl"]["total"] == 2 and len(report["playlists"]["pl"]["entries"]) == 2
 
 
