@@ -338,16 +338,56 @@ def different_song(a: str, b: str) -> bool:
 
     An unbracketed credit is no part of the name either: ``Fish feat Raekwon &
     Cappadonna`` is ``Fish``."""
-    x, y = (release_words(_TITLE_CREDIT.sub("", clean_album(t or ""))) for t in (a, b))
+    x, y = _song_words(a), _song_words(b)
     if not (x and y):
         return False
     jx, jy = "".join(x), "".join(y)
     return jx != jy and difflib.SequenceMatcher(None, jx, jy).ratio() < SAME_SONG_RATIO
 
 
+def _song_words(title: str) -> list[str]:
+    """*title*'s words as :func:`different_song` compares them: version notes and an unbracketed credit dropped."""
+    return release_words(_TITLE_CREDIT.sub("", clean_album(title or "")))
+
+
 _TITLE_CREDIT = re.compile(r"\s+(?:feat\.?|ft\.?|featuring)\s.*$", re.IGNORECASE)
 """A featured-artist credit at the end of a title, outside brackets
 (:func:`~music_fetch.usenet.clean_album` drops the bracketed ones)."""
+
+
+def close_title(name: str, title: str) -> bool:
+    """True when an entry's *name* and an item's *title* are one song spelt
+    apart (homelab#2703): ``South Town Girls`` and ``Southtown Girls``, or a
+    changed word in a long title, by :func:`different_song`'s measure.  Both
+    must have words and be latin (:func:`~music_fetch.usenet.latin`), since a
+    title with none never differs and so can't agree either, and the numbers
+    in them must be the same: ``Part 1`` and ``Part 2`` are as alike by letters
+    as a typo.  Only a check at a slot the number rung already read
+    (:func:`number_match`): it never matches two recordings by itself."""
+    x, y = _song_words(name), _song_words(title)
+    if not (x and y and latin(name) and latin(title)):
+        return False
+    return (sorted(int(w) for w in x if w.isdigit()) == sorted(int(w) for w in y if w.isdigit())
+            and not different_song(name, title))
+
+
+_NUMBERED = re.compile(r"^\s*(?P<artist>\S.*?)\s*[-–_.]\s*(?P<number>\d{1,3})\s*[-–_.]\s*(?P<title>\S.*)$")
+"""A title a release tagged as ``<artist>-<track number>-<title>``, with or without spaces around the dashes."""
+
+
+def release_prefix_dropped(item) -> str:
+    """*item*'s title without the release's artist and its own track number in
+    front (homelab#2703): ``Le Tigre-02-hot topic`` at track 2 by Le Tigre is
+    ``hot topic``.  The artist is the item's artist or album artist, word for
+    word, and the number its track's, so a title that merely holds a dash and a
+    number keeps them.  Else the title as it is."""
+    title = item.title or ""
+    found = _NUMBERED.match(title)
+    if not found or int(found["number"]) != disc_track(item)[1]:
+        return title
+    artist = release_words(found["artist"])
+    credits = (getattr(item, "artist", None) or "", getattr(item, "albumartist", None) or "")
+    return found["title"] if artist and any(artist == release_words(c) for c in credits) else title
 
 
 def disc_track(item) -> tuple[int, int]:
@@ -404,6 +444,12 @@ def number_match(track: PlaylistTrack, items, recordings) -> tuple[object | None
     discs the items of each disc meet at one slot: the title picks one, one
     title twice links neither, and an entry on a later disc finds no item.
 
+    When no item at the slot has the title, one whose title is the entry's
+    spelt apart (:func:`close_title`), or carries the release's artist and its
+    track number in front (:func:`release_prefix_dropped`), is read as having
+    it (homelab#2703): the slot already narrowed it to one track, so a release
+    tag's spelling doesn't leave the entry empty.
+
     A version only one side names (:func:`version_clash`) doesn't link, nor do
     ISRCs that disagree, unless :func:`isrc_guess_refuted`."""
     where = {"disc": track.disc, "track": track.track}
@@ -411,6 +457,9 @@ def number_match(track: PlaylistTrack, items, recordings) -> tuple[object | None
     if not at:
         return None, None
     named = [i for i in at if same_base_title(track.name, i.title or "")]
+    if not named:
+        named = [i for i in at if any(same_base_title(track.name, t) or close_title(track.name, t)
+                                      for t in dict.fromkeys((i.title or "", release_prefix_dropped(i))))]
     if not named:
         return None, {"why": OTHER_TITLE, "item_id": at[0].id, "item_title": at[0].title, **where}
     if len(named) > 1:
