@@ -429,6 +429,13 @@ OTHER_TITLE, SEVERAL_ITEMS = "number, other title", "number, several items"
 OTHER_VERSION, OTHER_ISRC = "number, other version", "number, other isrc"
 NEAR_ISRC = "number, near-miss isrc"
 NO_ITEM, HELD_ELSEWHERE = "no item", "number, held by another item"
+SETTLED = frozenset({NO_ITEM, OTHER_TITLE, OTHER_VERSION, OTHER_ISRC})
+"""The reasons an imported album's entry stays empty for good (homelab#2703):
+the release holds no track there, or another song, version or recording, and
+neither a re-grab nor a later remaster fills it.  The scan doesn't count such an
+entry as empty (:func:`music_scan.backfill.settled_entries`).  A near-miss ISRC,
+several items with its title, or an ambiguous ISRC is not settled: a recording
+or a fingerprint still says which."""
 
 
 def number_match(track: PlaylistTrack, items, recordings) -> tuple[object | None, dict | None]:

@@ -260,8 +260,77 @@ def test_regen_records_the_empty_slots(env) -> None:
 
     with state.session() as conn:
         report = state.get(conn, state.EMPTY_SLOTS)
-    assert report["playlists"]["full"] == {"total": 0, "entries": []}
+    assert report["playlists"]["full"] == {"total": 0, "settled": 0, "entries": []}
     assert report["playlists"]["pl"]["total"] == 2 and len(report["playlists"]["pl"]["entries"]) == 2
+
+
+def _release_item(item_id, title, disc, track, path, key="7", **flex):
+    """Album record *key*'s release item at *disc*-*track*."""
+    it = _item(title, path, album_record=key, via="usenet", **flex)
+    it.id, it.disc, it.track, it.tracktotal = item_id, disc, track, 0
+    return it
+
+
+# Album record 7's entries, as its store lists them: [name, artist, song ID, ISRC, disc, track].
+GONE = ["Gone", "Artist", "G1", None, 1, 13]          # no item at 1-13
+RENAMED = ["Renamed", "Artist", "R1", None, 1, 2]     # another song at 1-2
+NEAR = ["Near", "Artist", "N2", "GBALZ0500226", 1, 3]  # the item at 1-3 holds a near-miss ISRC
+
+
+def _album_store(*entries) -> None:
+    store.save(store.Store.from_songs("pl", [_song("Tagged", "T1")] + [
+        {**_song(name, sid), "isrc": isrc} for name, _, sid, isrc, _, _ in entries]))
+
+
+def _report() -> dict:
+    from music_fetch import state
+
+    with state.session() as conn:
+        return state.get(conn, state.EMPTY_SLOTS)
+
+
+def test_regen_leaves_settled_entries_out_of_the_empty_slots(env, tmp_path, monkeypatch) -> None:
+    """homelab#2703: an imported album's entry the number rung leaves empty for a
+    settled reason (no item, another title at its slot) is no work to do, so the
+    gauge and the digest's document don't count it.  A near-miss ISRC is still
+    one: a recording or a fingerprint settles it."""
+    from music_scan.metrics import ScanMetrics
+    from music_scan.scan import regen_playlists
+
+    _, _, lib = env
+    lib.all_items.return_value = lib.all_items.return_value + [
+        _release_item(11, "Other Song", 1, 2, tmp_path / "library" / "a" / "02.m4a"),
+        _release_item(12, "Near", 1, 3, tmp_path / "library" / "a" / "03.m4a", isrc="GBLAZ0500226"),
+    ]
+    monkeypatch.setattr("music_scan.scan._album_records",
+                        lambda: {"7": {"status": "imported", "playlists": {"pl": [GONE, RENAMED, NEAR]}}})
+    _album_store(GONE, RENAMED, NEAR)
+    metrics = ScanMetrics()
+    regen_playlists(metrics)
+    assert metrics.slots_empty == {"pl": 1}
+    assert _report()["playlists"]["pl"] == {"total": 1, "settled": 2, "entries": ["Artist — Near"]}
+
+
+def test_regen_counts_a_no_item_entry_while_its_release_has_an_unplaced_item(env, tmp_path, monkeypatch) -> None:
+    """An item at track 0 may still be placed at the entry's slot by its
+    fingerprint (homelab#2680), so "no item" is not settled yet; an album not
+    imported settles nothing."""
+    from music_scan.metrics import ScanMetrics
+    from music_scan.scan import regen_playlists
+
+    _, _, lib = env
+    lib.all_items.return_value = lib.all_items.return_value + [
+        _release_item(11, "Untitled", 0, 0, tmp_path / "library" / "a" / "00.m4a"),
+        _release_item(12, "Other Song", 1, 2, tmp_path / "library" / "b" / "02.m4a", key="8"),
+    ]
+    monkeypatch.setattr("music_scan.scan._album_records",
+                        lambda: {"7": {"status": "imported", "playlists": {"pl": [GONE]}},
+                                 "8": {"status": "wanted", "playlists": {"pl": [RENAMED]}}})
+    _album_store(GONE, RENAMED)
+    metrics = ScanMetrics()
+    regen_playlists(metrics)
+    assert metrics.slots_empty == {"pl": 2}
+    assert _report()["playlists"]["pl"] == {"total": 2, "settled": 0, "entries": ["Artist — Gone", "Artist — Renamed"]}
 
 
 # ---------------------------------------------------------------------------

@@ -136,7 +136,9 @@ rescues a file until the purge. The import's event (`album_history`) says which 
   together, never by title alone. A track left without one logs `[NOID]` or `[NUMBER]`, shows in
   the id_linked event's `skipped`, and its playlist entry stays empty, so the fetch may download
   it again. `backfill_album_ids` runs that rung over albums already imported: it only writes
-  Spotify IDs, so it moves no file and retires or merges nothing.
+  Spotify IDs, so it moves no file and retires or merges nothing. An entry the rung leaves empty
+  because the release has no track there, or another title, version or ISRC at its slot, stays
+  empty for good: the digest's empty_slots counts it as `settled`, not as work to do.
 - **A release whose files carry no track numbers** (every item at track 0, counted in
   `library_status`' shapes as no_track): the rung has no slot to read, so no entry links. The
   import, and `backfill_album_ids` for an album already imported, look each such item up on
