@@ -7,13 +7,11 @@ on:
   pull_request:
     branches: [main]
     paths: ["service/**", "fetch/**", "scan/**", "scripts/**", "tests/**", "config/**", "compose.yml", "justfile", "mcp/**", ".github/workflows/service.yml", "trivy.yaml", ".trivyignore.yaml"]
-  workflow_dispatch:
 
 # A second push to a PR cancels the run it supersedes instead of billing both.
 # Pushes to main are never cancelled: those publish the image (#318).
 concurrency:
-  # A manual run gets its own group: in main's it would replace a queued run that publishes.
-  group: ci-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && '-manual' || '' }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
