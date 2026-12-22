@@ -256,7 +256,7 @@ This file is the single source of truth for playlists. `music-ingest` reconciles
 
 - Removals go by row position over the native API, so the playlist is read again right before the writes; when its songs differ from the cycle's read, nothing is written and it sits the cycle out (skip reason `changed`).
 - An item is added as the song Navidrome holds at its path. Until Navidrome has scanned a new download there is none, and the add stays pending (`[SYNC] <playlist>: N item(s) wait for Navidrome to scan their file`).
-- A cycle that would remove more than 20 tracks writes nothing to the playlist: the would-trip `navidrome_writes`, WARNING every cycle, never latched.
+- Removals are not capped: a trim made on Spotify reaches the playlist in one cycle. A store whose view is empty while the snapshot isn't writes nothing: the `empty` trip (`[SYNC] <playlist>: tripped empty: …`, WARNING every cycle, never latched).
 
 The snapshot advances only with the writes; when they fail (skip reason `failed`, ERROR) it stays, and the next cycle plans again. Under `dry-run` a bound playlist is compared and reported only. Logged: `[SYNC] <playlist>: Navidrome playlist written: added A, removed R`, with the items. Pushed after an `ok` cycle: `music_playlist_sync_applied{playlist,kind}` (`navidrome_add`, `navidrome_remove`: what this cycle wrote, for bound playlists under `navidrome`) and `music_playlist_sync_cutover_stuck{playlist}` (per binding: 1 when its cutover began over an hour ago and isn't done).
 

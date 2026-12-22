@@ -438,12 +438,19 @@ def test_mixed_removes_a_second_copy_by_its_place():
     assert p.navidrome_removes == ["m1"] and p.remove_at == [2]
 
 
-@pytest.mark.parametrize("extra, tripped", [(ps.MAX_WRITES, False), (ps.MAX_WRITES + 1, True)])
-def test_mixed_guards_the_navidrome_playlist_against_a_mass_removal(extra, tripped):
-    """The store lost *extra* entries at once; only mixed mode has the rule."""
-    n = 3 + extra
+def test_mixed_does_not_cap_a_trim():
+    """A trim made on Spotify reaches Navidrome whole (homelab#2361, Breaker)."""
+    n = 3 + ps.MAX_WRITES + 1
     _, snap, tracks = steady(n)
-    store = [sp(i) for i in (1, 2, 3)]
-    p = plan(store, snap, tracks, LIB, mixed=True)
-    assert len(p.navidrome_removes) == extra and (ps.NAVIDROME_WRITES in p.trips) is tripped
-    assert ps.NAVIDROME_WRITES not in plan(store, snap, tracks, LIB).trips
+    p = plan([sp(i) for i in (1, 2, 3)], snap, tracks, LIB, mixed=True)
+    assert len(p.navidrome_removes) == n - 3 and p.trips == []
+
+
+def test_mixed_an_empty_view_is_the_empty_trip():
+    """Spotify isn't read in mixed mode, so the store stands in for it."""
+    _, snap, tracks = steady()
+    for store in ([], [Entry("spotify:s9")]):  # no entries; none that resolves
+        p = plan(store, snap, tracks, LIB, mixed=True)
+        assert p.trips == [ps.EMPTY] and p.navidrome_removes == [] and p.remove_at == []
+    assert plan([], None, tracks, LIB, mixed=True).taken
+    assert ps.EMPTY not in plan([], snap, tracks, LIB).trips

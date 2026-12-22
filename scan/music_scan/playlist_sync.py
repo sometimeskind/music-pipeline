@@ -89,9 +89,10 @@ view would absorb the edit (a deleted track would come back at the next cycle,
 an added one would go), so the mixed snapshot is the merged view with the
 cycle's Navidrome deltas put back: a local delete's row stays as it was, and a
 local add's item stays out.  Every cycle then reports the edit again until
-Spotify writes are on.  One more rule guards the playlist, ``navidrome_writes``:
-more than :data:`MAX_WRITES` removals from it in one cycle, which the flow
-answers by writing nothing to it.
+Spotify writes are on.  Removals from the playlist are not capped: a trim made
+on Spotify reaches it whole.  Spotify isn't read here, so the store stands in
+for it in rule 5: a view that is empty while the snapshot isn't is the
+``empty`` trip, and nothing is written.
 """
 
 from __future__ import annotations
@@ -107,8 +108,6 @@ MAX_DELETES_PER_HOUR = 5
 PRESENT, UNMAPPED, HIDDEN, LOCAL_DELETE, CONFLICT = "present", "unmapped", "hidden", "local_delete", "conflict"
 # Breaker rules.
 NO_STORE, EMPTY, WRITES, DELETES = "no_store", "empty", "writes", "deletes"
-# Mixed mode's guard on the Navidrome playlist.
-NAVIDROME_WRITES = "navidrome_writes"
 # The key prefix of a promotion's placeholder entry, swapped for the Spotify
 # record once the write returns.
 PROMOTE = "promote:"
@@ -326,7 +325,7 @@ def plan(
         if not tracks and view:
             return Plan(trips=[EMPTY])
         return Plan(taken=True, entries=list(store), view=view, snapshot=take(view, tracks))
-    if not tracks and snapshot:
+    if snapshot and (not tracks or (mixed and not view)):
         return Plan(trips=[EMPTY])
 
     out = Plan()
@@ -389,8 +388,6 @@ def plan(
     if mixed:
         added, deleted = {a.item for a in out.adds}, set(out.local_deletes)
         out.snapshot = [h for h in out.snapshot if h.item not in added] + [h for h in snapshot if h.item in deleted]
-        if len(out.navidrome_removes) > MAX_WRITES:
-            out.trips.append(NAVIDROME_WRITES)
 
     if out.spotify_writes > MAX_WRITES:
         out.trips.append(WRITES)

@@ -894,7 +894,7 @@ def test_mixed_in_step_writes_nothing_and_reads_once(mixed):
     plans = _series(mixed.pushed["music_playlist_sync_ok"])
     assert 'music_playlist_sync_applied{playlist="pl",kind="navidrome_add"} 0' in plans
     assert 'music_playlist_sync_applied{playlist="pl",kind="navidrome_remove"} 0' in plans
-    assert 'music_playlist_sync_would_trip{playlist="pl",rule="navidrome_writes"} 0' in plans
+    assert 'music_playlist_sync_would_trip{playlist="pl",rule="empty"} 0' in plans
     assert 'music_playlist_sync_cutover_stuck{playlist="pl"} 0' in plans
     assert not any('applied{playlist="other"' in line for line in plans)
 
@@ -1001,20 +1001,16 @@ def test_mixed_a_playlist_that_changed_since_the_read_is_skipped(mixed, caplog):
     assert _snapshots() == {"pl": [(1, "s1"), (2, "s2"), (3, "s3")]}
 
 
-def test_mixed_a_mass_removal_writes_nothing(mixed, monkeypatch, caplog):
-    from music_scan import playlist_sync
-
-    monkeypatch.setattr(playlist_sync, "MAX_WRITES", 0)
-    _nightly(_song("One", "S1"), _song("Four", "S4"))
+def test_mixed_an_empty_store_writes_nothing(mixed, caplog):
+    SAVE(store.Store.from_songs("pl", []))
     with caplog.at_level(logging.INFO, logger="music_scan.playlist_sync_cycle"):
         assert cycle.run(_free, mixed.hold) == "ok"
     mixed.add.assert_not_called()
     mixed.remove.assert_not_called()
     mixed.playlist_tracks.assert_called_once()
-    assert "[SYNC] pl: 1 removals are pending, more than 0 (navidrome_writes)" in caplog.text
+    assert "[SYNC] pl: tripped empty: nothing is written to its Navidrome playlist" in caplog.text
     plans = _series(mixed.pushed["music_playlist_sync_ok"])
-    assert 'music_playlist_sync_would_trip{playlist="pl",rule="navidrome_writes"} 1' in plans
-    assert 'music_playlist_sync_applied{playlist="pl",kind="navidrome_remove"} 0' in plans
+    assert 'music_playlist_sync_would_trip{playlist="pl",rule="empty"} 1' in plans
     assert _snapshots() == {"pl": [(1, "s1"), (2, "s2"), (3, "s3")]}
 
 

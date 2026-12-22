@@ -74,9 +74,9 @@ an added track goes to the end.
 - An item is added as the song Navidrome holds at its path
   (:func:`navidrome.song_for`).  Until Navidrome has scanned a new download
   there is none, and the add stays pending.
-- A plan that would remove more than :data:`playlist_sync.MAX_WRITES` tracks
-  writes nothing: the would-trip ``navidrome_writes``, reported every cycle and
-  never latched.
+- Removals are not capped, so a trim made on Spotify reaches the playlist in
+  one cycle.  A store whose view is empty while the snapshot isn't writes
+  nothing: the ``empty`` trip, reported every cycle and never latched.
 - The snapshot advances only with the writes: after them it is the plan's, with
   the songs of the items added and without the items still waiting for one.
   When they fail (``failed``), are refused or are skipped it stays as it was.
@@ -150,8 +150,7 @@ REFUSED = "twoway_refused"
 # A bound playlist's songs moved between the cycle's read and its writes.
 CHANGED = "changed"
 # Breaker rules, for the would-trip series.
-RULES = (playlist_sync.NO_STORE, playlist_sync.EMPTY, playlist_sync.WRITES, playlist_sync.DELETES,
-         playlist_sync.NAVIDROME_WRITES)
+RULES = (playlist_sync.NO_STORE, playlist_sync.EMPTY, playlist_sync.WRITES, playlist_sync.DELETES)
 # The kinds of write a mixed-mode cycle applies.
 APPLIED = ("navidrome_add", "navidrome_remove")
 # How long a cutover may stay ``cutting`` before it counts as stuck.
@@ -499,11 +498,6 @@ def apply(cycle: Cycle) -> None:
         if not r.mixed or p is None or p.taken or halted(p):
             continue
         r.applied = dict.fromkeys(APPLIED, 0)
-        if playlist_sync.NAVIDROME_WRITES in p.trips:
-            logger.warning("[SYNC] %s: %d removals are pending, more than %d (%s): nothing is written to its "
-                           "Navidrome playlist", r.name, len(p.remove_at), playlist_sync.MAX_WRITES,
-                           playlist_sync.NAVIDROME_WRITES)
-            continue
         playlist_id = cycle.bindings[r.name].navidrome_id
         added: dict[int, str] = {}
         try:
@@ -562,7 +556,11 @@ def report(cycle: Cycle, elapsed: float) -> None:
             continue
         if halted(p):
             trips += 1
-            logger.warning("[SYNC-DRY] %s: would trip %s", r.name, ", ".join(p.trips))
+            if r.mixed:
+                logger.warning("[SYNC] %s: tripped %s: nothing is written to its Navidrome playlist", r.name,
+                               ", ".join(p.trips))
+            else:
+                logger.warning("[SYNC-DRY] %s: would trip %s", r.name, ", ".join(p.trips))
             continue
         if p.taken:
             taken += 1
