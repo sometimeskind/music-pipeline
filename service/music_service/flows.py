@@ -1240,7 +1240,8 @@ def _hold_for_cutover() -> Iterator[None]:
 @flow(name="music-playlist-sync", log_prints=True)
 def playlist_sync_flow() -> None:
     """One two-way playlist sync cycle (``PLAYLIST_SYNC``: ``dry-run`` reports;
-    ``navidrome`` cuts a ``twoway`` playlist over too).
+    ``navidrome`` also cuts a ``twoway`` playlist over and writes a bound
+    playlist's Navidrome side).
 
     A failed cycle is the ``error`` outcome on the Pushgateway, not a failed
     flow run: ``MusicPlaylistSyncFailing`` judges the rate, and a failed run
