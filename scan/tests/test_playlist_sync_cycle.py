@@ -17,6 +17,10 @@ from music_fetch import config, events, state, store
 from music_scan import metrics, navidrome, playlist_sync_cycle as cycle
 from music_scan.playlist_sync import Entry
 
+# The real store.save: the env fixture swaps it for one that fails, so a test
+# that plays the nightly calls this.
+SAVE = store.save
+
 URL = "http://navidrome.example.com"
 HEADERS = {"X-ND-Authorization": "Bearer jwt"}
 # Navidrome's updatedAt for an imported playlist: after any .m3u the tests write.
@@ -828,3 +832,225 @@ def test_starting_a_cutover_keeps_a_dry_run_snapshot_until_the_retake():
     with state.session() as conn:
         state.start_cutover(conn, "fresh")
     assert "fresh" not in _snapshots()  # a new row has no snapshot, not an empty one
+
+
+# --- mixed mode (phase 4): a bound playlist's Navidrome writes -------------------------------
+
+
+@pytest.fixture
+def mixed(cut, monkeypatch):
+    """``cut`` after the cutover: ``pl`` is bound to the Navidrome playlist ``api1``,
+    which holds its three tracks, and so does its snapshot.  The library has a fourth
+    item no store lists, whose Navidrome song is ``s4``.  Navidrome adds and removes
+    rows in ``tracks["api1"]``."""
+    env = cut
+    env.items.append(_item("Four", env.lib_root / "four.m4a", 4, spotify_ids="S4"))
+    env.rels = {"s1": "library/one.m4a", "s2": "library/two.m4a", "s3": "library/three.m4a",
+                "s4": "library/four.m4a"}
+    env.songs = {"four.m4a": "s4"}  # what song_for finds, by file name
+
+    def rows(*songs):
+        return [{**_row(env.rels[song], song), "id": str(at)} for at, song in enumerate(songs, 1)]
+
+    def remove(url, headers, pid, positions):
+        env.removed.append(list(positions))
+        env.tracks[pid] = rows(*[r["mediaFileId"] for r in env.tracks[pid] if r["id"] not in positions])
+
+    def add(url, headers, pid, songs):
+        env.added.append(list(songs))
+        env.tracks[pid] = rows(*[r["mediaFileId"] for r in env.tracks[pid]], *songs)
+        return len(songs)
+
+    env.rows, env.removed, env.added = rows, [], []
+    env.listing[:] = [_api_pls("api1", "pl")]
+    env.tracks = {"api1": rows("s1", "s2", "s3")}
+    (env.tmp / "playlists" / "pl.m3u").unlink()
+    _bind("pl", "api1")
+    _seed("pl", [(1, "s1"), (2, "s2"), (3, "s3")])
+    env.remove, env.add = mock.Mock(side_effect=remove), mock.Mock(side_effect=add)
+    env.song_for = mock.Mock(side_effect=lambda url, headers, path, nd_music, music: env.songs.get(path.name))
+    monkeypatch.setattr(navidrome, "remove_tracks", env.remove)
+    monkeypatch.setattr(navidrome, "add_tracks", env.add)
+    monkeypatch.setattr(navidrome, "song_for", env.song_for)
+    return env
+
+
+def _nightly(*songs):
+    """The nightly's store rewrite: ``pl`` lists *songs*, then its local entry."""
+    pl = store.Store.from_songs("pl", list(songs))
+    pl.entries.append({store.LOCAL: {"id": 3, "path": "x", "title": "Three", "artist": "Artist"}})
+    SAVE(pl)
+
+
+def _songs(env):
+    return [r["mediaFileId"] for r in env.tracks["api1"]]
+
+
+def test_mixed_in_step_writes_nothing_and_reads_once(mixed):
+    assert cycle.run(_free, mixed.hold) == "ok"
+    mixed.playlist_tracks.assert_called_once_with(URL, HEADERS, "api1")
+    mixed.remove.assert_not_called()
+    mixed.add.assert_not_called()
+    plans = _series(mixed.pushed["music_playlist_sync_ok"])
+    assert 'music_playlist_sync_applied{playlist="pl",kind="navidrome_add"} 0' in plans
+    assert 'music_playlist_sync_applied{playlist="pl",kind="navidrome_remove"} 0' in plans
+    assert 'music_playlist_sync_would_trip{playlist="pl",rule="navidrome_writes"} 0' in plans
+    assert 'music_playlist_sync_cutover_stuck{playlist="pl"} 0' in plans
+    assert not any('applied{playlist="other"' in line for line in plans)
+
+
+def test_mixed_brings_a_store_change_to_the_bound_playlist(mixed, caplog):
+    """The nightly dropped Two and listed Four: its row goes by position, Four is
+    appended as Navidrome's song at its path, and the snapshot follows."""
+    _nightly(_song("One", "S1"), _song("Four", "S4"))
+    with caplog.at_level(logging.INFO, logger="music_scan.playlist_sync_cycle"):
+        assert cycle.run(_free, mixed.hold) == "ok"
+    assert mixed.removed == [["2"]] and mixed.added == [["s4"]]
+    assert _songs(mixed) == ["s1", "s3", "s4"]
+    path = mixed.song_for.call_args.args[2]
+    assert path == mixed.lib_root / "four.m4a" and mixed.song_for.call_args.args[4] == mixed.lib_root.parent
+    assert _snapshots() == {"pl": [(1, "s1"), (3, "s3"), (4, "s4")]}
+    assert "[SYNC] pl: Navidrome playlist written: added 1, removed 1" in caplog.text
+    assert "[SYNC]   pl added: 4 Artist — Four" in caplog.text
+    assert "[SYNC]   pl removed: 2 Artist — Two" in caplog.text
+    plans = _series(mixed.pushed["music_playlist_sync_ok"])
+    assert 'music_playlist_sync_applied{playlist="pl",kind="navidrome_add"} 1' in plans
+    assert 'music_playlist_sync_applied{playlist="pl",kind="navidrome_remove"} 1' in plans
+
+    # The next cycle finds it in step.
+    assert cycle.run(_free, mixed.hold) == "ok"
+    assert mixed.removed == [["2"]] and mixed.added == [["s4"]]
+    plans = _series(mixed.pushed["music_playlist_sync_ok"])
+    assert 'music_playlist_sync_pending{playlist="pl",kind="navidrome_add"} 0' in plans
+    assert 'music_playlist_sync_applied{playlist="pl",kind="navidrome_add"} 0' in plans
+    assert 'music_playlist_sync_pending{playlist="pl",kind="local_delete"} 0' in plans
+
+
+def test_mixed_an_item_navidrome_hasnt_scanned_waits_and_is_no_delete_meanwhile(mixed, caplog):
+    _nightly(_song("One", "S1"), _song("Two", "S2"), _song("Four", "S4"))
+    mixed.songs.clear()
+    with caplog.at_level(logging.INFO, logger="music_scan.playlist_sync_cycle"):
+        assert cycle.run(_free, mixed.hold) == "ok"
+        assert cycle.run(_free, mixed.hold) == "ok"
+    mixed.add.assert_not_called()
+    assert _snapshots() == {"pl": [(1, "s1"), (2, "s2"), (3, "s3")]}  # Four stays out until it is there
+    assert "[SYNC] pl: 1 item(s) wait for Navidrome to scan their file before they are added" in caplog.text
+    plans = _series(mixed.pushed["music_playlist_sync_ok"])
+    assert 'music_playlist_sync_pending{playlist="pl",kind="navidrome_add"} 1' in plans
+    assert 'music_playlist_sync_pending{playlist="pl",kind="local_delete"} 0' in plans
+
+    mixed.songs["four.m4a"] = "s4"
+    assert cycle.run(_free, mixed.hold) == "ok"
+    assert mixed.added == [["s4"]] and _snapshots()["pl"][-1] == (4, "s4")
+
+
+def test_mixed_a_track_deleted_in_navidrome_stays_pending_and_is_not_added_back(mixed):
+    mixed.tracks["api1"] = mixed.rows("s1", "s3")
+    for _ in range(2):
+        assert cycle.run(_free, mixed.hold) == "ok"
+        plans = _series(mixed.pushed["music_playlist_sync_ok"])
+        assert 'music_playlist_sync_pending{playlist="pl",kind="local_delete"} 1' in plans
+        assert 'music_playlist_sync_pending{playlist="pl",kind="spotify_remove"} 1' in plans
+    mixed.add.assert_not_called()
+    mixed.remove.assert_not_called()
+    assert _songs(mixed) == ["s1", "s3"]
+    assert _snapshots() == {"pl": [(1, "s1"), (2, "s2"), (3, "s3")]}
+
+
+def test_mixed_a_track_added_in_navidrome_stays_pending_and_is_not_removed(mixed):
+    mixed.tracks["api1"] = mixed.rows("s1", "s4", "s2", "s3")
+    for _ in range(2):
+        assert cycle.run(_free, mixed.hold) == "ok"
+        plans = _series(mixed.pushed["music_playlist_sync_ok"])
+        assert 'music_playlist_sync_pending{playlist="pl",kind="promotion"} 1' in plans
+    mixed.add.assert_not_called()
+    mixed.remove.assert_not_called()
+    assert _songs(mixed) == ["s1", "s4", "s2", "s3"]
+    assert _snapshots() == {"pl": [(1, "s1"), (2, "s2"), (3, "s3")]}
+
+
+def test_mixed_applies_a_store_change_beside_a_pending_navidrome_edit(mixed):
+    """Two deleted in Navidrome while the nightly listed Four: Four is added, the
+    delete stays pending, and Two is not added back."""
+    mixed.tracks["api1"] = mixed.rows("s1", "s3")
+    _nightly(_song("One", "S1"), _song("Two", "S2"), _song("Four", "S4"))
+    assert cycle.run(_free, mixed.hold) == "ok"
+    assert mixed.added == [["s4"]] and _songs(mixed) == ["s1", "s3", "s4"]
+    mixed.remove.assert_not_called()
+    assert _snapshots() == {"pl": [(1, "s1"), (2, "s2"), (3, "s3"), (4, "s4")]}
+    assert cycle.run(_free, mixed.hold) == "ok"
+    assert mixed.added == [["s4"]]
+    assert 'music_playlist_sync_pending{playlist="pl",kind="local_delete"} 1' in _series(
+        mixed.pushed["music_playlist_sync_ok"])
+
+
+def test_mixed_a_playlist_that_changed_since_the_read_is_skipped(mixed, caplog):
+    """An edit lands between the cycle's read and its writes: the positions are
+    stale, so nothing is written and the next cycle plans again."""
+    _nightly(_song("One", "S1"), _song("Four", "S4"))
+    reads = [mixed.rows("s1", "s2", "s3"), mixed.rows("s2", "s1", "s3")]
+    mixed.playlist_tracks.side_effect = lambda url, headers, pid: reads.pop(0)
+    with caplog.at_level(logging.INFO, logger="music_scan.playlist_sync_cycle"):
+        assert cycle.run(_free, mixed.hold) == "ok"
+    mixed.add.assert_not_called()
+    mixed.remove.assert_not_called()
+    assert "[SYNC] pl: its Navidrome playlist changed during the cycle" in caplog.text
+    plans = _series(mixed.pushed["music_playlist_sync_ok"])
+    assert 'music_playlist_sync_skipped{playlist="pl",reason="changed"} 1' in plans
+    assert not any('playlist="pl",kind=' in line for line in plans)
+    assert _snapshots() == {"pl": [(1, "s1"), (2, "s2"), (3, "s3")]}
+
+
+def test_mixed_a_mass_removal_writes_nothing(mixed, monkeypatch, caplog):
+    from music_scan import playlist_sync
+
+    monkeypatch.setattr(playlist_sync, "MAX_WRITES", 0)
+    _nightly(_song("One", "S1"), _song("Four", "S4"))
+    with caplog.at_level(logging.INFO, logger="music_scan.playlist_sync_cycle"):
+        assert cycle.run(_free, mixed.hold) == "ok"
+    mixed.add.assert_not_called()
+    mixed.remove.assert_not_called()
+    mixed.playlist_tracks.assert_called_once()
+    assert "[SYNC] pl: 1 removals are pending, more than 0 (navidrome_writes)" in caplog.text
+    plans = _series(mixed.pushed["music_playlist_sync_ok"])
+    assert 'music_playlist_sync_would_trip{playlist="pl",rule="navidrome_writes"} 1' in plans
+    assert 'music_playlist_sync_applied{playlist="pl",kind="navidrome_remove"} 0' in plans
+    assert _snapshots() == {"pl": [(1, "s1"), (2, "s2"), (3, "s3")]}
+
+
+@pytest.mark.parametrize("broken", ["remove", "add", "short"])
+def test_mixed_a_failed_write_is_left_to_the_next_cycle(mixed, caplog, broken):
+    _nightly(_song("One", "S1"), _song("Four", "S4"))
+    if broken == "short":
+        mixed.add.side_effect = lambda *a: 0
+    else:
+        getattr(mixed, broken).side_effect = RuntimeError("Navidrome said no")
+    with caplog.at_level(logging.INFO, logger="music_scan.playlist_sync_cycle"):
+        assert cycle.run(_free, mixed.hold) == "ok"
+    assert "[SYNC] pl: writing its Navidrome playlist failed" in caplog.text
+    assert _snapshots() == {"pl": [(1, "s1"), (2, "s2"), (3, "s3")]}
+    plans = _series(mixed.pushed["music_playlist_sync_ok"])
+    assert 'music_playlist_sync_skipped{playlist="pl",reason="failed"} 1' in plans
+    assert not any("music_playlist_sync_applied" in line for line in plans)
+
+
+def test_under_dry_run_a_bound_playlist_is_only_reported(mixed, monkeypatch):
+    monkeypatch.setenv(cycle.MODE_ENV, "dry-run")
+    _nightly(_song("One", "S1"), _song("Four", "S4"))
+    assert cycle.run(_free, mixed.hold) == "ok"
+    mixed.add.assert_not_called()
+    mixed.remove.assert_not_called()
+    plans = _series(mixed.pushed["music_playlist_sync_ok"])
+    assert 'music_playlist_sync_pending{playlist="pl",kind="navidrome_add"} 1' in plans
+    assert not any("music_playlist_sync_applied" in line for line in plans)
+    assert _snapshots() == {"pl": [(1, "s1"), (2, "s2"), (3, "s3")]}
+
+
+@pytest.mark.parametrize("age, stuck", [("59 minutes", 0), ("61 minutes", 1)])
+def test_a_cutover_that_stays_cutting_for_an_hour_is_stuck(env, age, stuck):
+    _bind("pl", None, "cutting")
+    with state.session() as conn:
+        conn.execute("UPDATE playlist_sync SET cut_at = now() - %s::interval WHERE playlist = 'pl'", (age,))
+    assert cycle.run(_free) == "ok"
+    assert f'music_playlist_sync_cutover_stuck{{playlist="pl"}} {stuck}' in _series(
+        env.pushed["music_playlist_sync_ok"])

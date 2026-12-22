@@ -376,3 +376,74 @@ def test_breaker_counts_merge_writes_not_raw_deltas():
     p = plan(store, snap, tracks, LIB | set(range(140, 170)))
     assert p.spotify_writes == 0 and p.trips == []
     assert p.pending()["hidden"] == 20
+
+
+# --- Mixed mode (phase 4): the Navidrome writes are applied, the Navidrome deltas stay pending ---
+
+
+def test_mixed_brings_a_store_change_to_navidrome_and_absorbs_it():
+    """Spotify dropped 3 and added 4 at the nightly (the store holds it already):
+    the writes are regen's, and the snapshot is the new view."""
+    _, snap, tracks = steady()
+    p = plan([sp(1), sp(2), sp(4)], snap, tracks, LIB, mixed=True)
+    assert p.navidrome_removes == ["m3"] and p.remove_at == [2] and p.navidrome_adds == [4]
+    assert p.local_deletes == p.adds == [] and p.trips == []
+    assert p.snapshot == [Held(1, "m1"), Held(2, "m2"), Held(4, None)]
+
+
+def test_mixed_keeps_a_local_delete_pending_and_never_adds_the_track_back():
+    store, snap, _ = steady()
+    tracks = [tr(1), tr(3)]
+    p = plan(store, snap, tracks, LIB, mixed=True)
+    assert p.local_deletes == [2] and p.spotify_removes == ["spotify:s2"]
+    assert p.navidrome_adds == p.navidrome_removes == []
+    assert sorted(p.snapshot, key=lambda h: h.item) == held(1, 2, 3)  # 2's row as it was
+    # The next cycle, from that snapshot, reports the same delete.
+    assert plan(store, p.snapshot, tracks, LIB, mixed=True).local_deletes == [2]
+    # Without the mode the snapshot would absorb it.
+    assert plan(store, snap, tracks, LIB).snapshot == held(1, 3)
+
+
+def test_mixed_keeps_a_local_add_pending_and_never_removes_the_track():
+    store, snap, _ = steady()
+    tracks = [tr(1), tr(9, promotable=True), tr(2), tr(8), tr(3)]
+    p = plan(store, snap, tracks, LIB, mixed=True)
+    assert p.adds == [Add(9, "spotify:s1", True), Add(8, "spotify:s2", False)]
+    assert p.navidrome_adds == p.navidrome_removes == []
+    assert p.snapshot == held(1, 2, 3)  # 9 and 8 stay out
+    assert plan(store, p.snapshot, tracks, LIB, mixed=True).adds == p.adds
+    assert plan(store, snap, tracks, LIB).snapshot == [Held(1, "m1"), Held(9, "m9"), Held(2, "m2"), Held(8, "m8"),
+                                                       Held(3, "m3")]
+
+
+def test_mixed_applies_a_store_change_beside_a_pending_edit():
+    """2 deleted and 9 added in Symfonium, while the store lost 3 and gained 4."""
+    _, snap, _ = steady()
+    tracks = [tr(1), tr(9), tr(3)]
+    p = plan([sp(1), sp(2), sp(4)], snap, tracks, LIB, mixed=True)
+    assert p.local_deletes == [2] and [a.item for a in p.adds] == [9]
+    assert p.navidrome_removes == ["m3"] and p.remove_at == [2] and p.navidrome_adds == [4]
+    assert sorted(p.snapshot, key=lambda h: h.item) == [Held(1, "m1"), Held(2, "m2"), Held(4, None)]
+
+
+def test_mixed_drops_the_row_of_a_pending_delete_once_the_store_lost_the_entry():
+    _, snap, _ = steady()
+    p = plan([sp(1), sp(3)], snap, [tr(1), tr(3)], LIB, mixed=True)
+    assert p.classes[2] == ps.HIDDEN and p.local_deletes == [] and p.snapshot == held(1, 3)
+
+
+def test_mixed_removes_a_second_copy_by_its_place():
+    store, snap, _ = steady(2)
+    p = plan(store, snap, [tr(1), tr(2), tr(1)], LIB, mixed=True)
+    assert p.navidrome_removes == ["m1"] and p.remove_at == [2]
+
+
+@pytest.mark.parametrize("extra, tripped", [(ps.MAX_WRITES, False), (ps.MAX_WRITES + 1, True)])
+def test_mixed_guards_the_navidrome_playlist_against_a_mass_removal(extra, tripped):
+    """The store lost *extra* entries at once; only mixed mode has the rule."""
+    n = 3 + extra
+    _, snap, tracks = steady(n)
+    store = [sp(i) for i in (1, 2, 3)]
+    p = plan(store, snap, tracks, LIB, mixed=True)
+    assert len(p.navidrome_removes) == extra and (ps.NAVIDROME_WRITES in p.trips) is tripped
+    assert ps.NAVIDROME_WRITES not in plan(store, snap, tracks, LIB).trips

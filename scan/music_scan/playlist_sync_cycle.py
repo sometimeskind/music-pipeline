@@ -1,4 +1,5 @@
-"""One cycle of the two-way playlist sync (homelab#2361): it reports, and cuts over.
+"""One cycle of the two-way playlist sync (homelab#2361): it reports, cuts over,
+and keeps a bound playlist in step with its store.
 
 The ``music-playlist-sync`` flow runs a cycle every 5 minutes while
 ``PLAYLIST_SYNC`` is ``dry-run`` or ``navidrome`` (``off``, the default, runs
@@ -7,9 +8,9 @@ its Navidrome playlist, and hands them to the merge core
 (:func:`playlist_sync.plan`).  It writes nothing to Spotify or the store, and
 reports what the first ``on`` cycle would do.  Under ``navidrome`` it also cuts
 one ``twoway`` playlist over to a Navidrome playlist of the sync's own
-(:mod:`music_scan.playlist_cutover`), the only Navidrome write so far; under
-``dry-run`` it logs that it would.  Bound playlists are compared and reported
-only, in both modes.
+(:mod:`music_scan.playlist_cutover`) and applies the Navidrome writes of every
+bound playlist ("Mixed mode" below); under ``dry-run`` it logs that it would
+cut over, and a bound playlist is compared and reported only.
 
 **Covered** is every playlist in ``playlists.conf`` that could become two-way:
 none of ``oneway``, ``nosync`` or ``album`` (``later`` is not in it), narrowed
@@ -44,8 +45,8 @@ skipped with its reason, when it has no imported Navidrome playlist, its
 Navidrome playlist has sync off, its ``.m3u`` is newer than the Navidrome
 playlist's ``updatedAt`` (written and not re-imported yet: Navidrome stamps
 ``updatedAt`` at every import, so until it has, the tracks are the last
-``.m3u``'s and a track downloaded since would read as an add), or reading it
-failed.  A missing store is the ``no_store`` would-trip (the merge core's).
+``.m3u``'s and a track downloaded since would read as an add), or reading or
+writing it failed.  A missing store is the ``no_store`` would-trip (the merge core's).
 
 **Bindings** (``playlist_sync``, migration 26; phase 4).  A playlist the
 cutover has bound is read by its binding's ``navidrome_id``, never by path, so
@@ -56,6 +57,29 @@ re-creates it.  One whose cutover is still running is skipped (``cutting``):
 the cutover finishes it.  The cutover (``navidrome`` only) binds a playlist; a
 cutover that is refused (``twoway_refused``) leaves it unbound and compared no
 further that cycle.
+
+**Mixed mode** (``navidrome``, bound playlists; :func:`apply`).  Regen writes
+no ``.m3u`` for a bound playlist, so the cycle does its work on the Navidrome
+playlist itself: it removes the tracks whose item left the store's view (and a
+second copy of an item) and appends the items that joined it, the plan's
+``navidrome_removes`` and ``navidrome_adds``.  An edit made in Navidrome is
+never undone and never written anywhere: it stays pending, cycle after cycle,
+until Spotify writes are on (the core's mixed snapshot).  Order is not synced:
+an added track goes to the end.
+
+- A removal names a row's position, which is good only until the playlist
+  changes.  So the playlist is read again right before the writes, and when its
+  songs differ from the read the plan was made from, nothing is written and the
+  playlist sits the cycle out (``changed``).
+- An item is added as the song Navidrome holds at its path
+  (:func:`navidrome.song_for`).  Until Navidrome has scanned a new download
+  there is none, and the add stays pending.
+- A plan that would remove more than :data:`playlist_sync.MAX_WRITES` tracks
+  writes nothing: the would-trip ``navidrome_writes``, reported every cycle and
+  never latched.
+- The snapshot advances only with the writes: after them it is the plan's, with
+  the songs of the items added and without the items still waiting for one.
+  When they fail (``failed``), are refused or are skipped it stays as it was.
 
 **Snapshots** (``playlist_sync``, migration 24).  The first cycle that reads
 a playlist takes its snapshot; a dry run never advances one, so pending is
@@ -82,7 +106,11 @@ plan's numbers in place): ``music_playlist_sync_last_ok_timestamp_seconds``,
 couldn't decide),
 ``music_playlist_sync_would_trip{playlist,rule}`` and
 ``music_playlist_sync_skipped{playlist,reason}``.  A skipped playlist has no
-pending series that cycle, so it never reads as zero pending.
+pending series that cycle, so it never reads as zero pending.  Under
+``navidrome`` also ``music_playlist_sync_applied{playlist,kind}`` (a bound
+playlist's ``navidrome_add`` and ``navidrome_remove``: what this cycle wrote)
+and, in every mode, ``music_playlist_sync_cutover_stuck{playlist}`` per
+binding: 1 for a cutover begun more than :data:`STUCK_SECONDS` ago and not done.
 """
 
 from __future__ import annotations
@@ -95,8 +123,8 @@ import re
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from datetime import datetime
-from pathlib import PurePosixPath
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
 
 from music_fetch import config, state, store
 from music_scan import metrics, navidrome, playlist_shadow, playlist_sync, playlists, scan
@@ -119,8 +147,15 @@ OUTCOMES = (OK, BUSY, SCANNING, ERROR)
 NO_NAVIDROME, SYNC_OFF, M3U_NEWER, FAILED = "no_navidrome_playlist", "navidrome_sync_off", "m3u_newer", "failed"
 BOUND_MISSING, CUTTING = "bound_playlist_missing", "cutting"
 REFUSED = "twoway_refused"
+# A bound playlist's songs moved between the cycle's read and its writes.
+CHANGED = "changed"
 # Breaker rules, for the would-trip series.
-RULES = (playlist_sync.NO_STORE, playlist_sync.EMPTY, playlist_sync.WRITES, playlist_sync.DELETES)
+RULES = (playlist_sync.NO_STORE, playlist_sync.EMPTY, playlist_sync.WRITES, playlist_sync.DELETES,
+         playlist_sync.NAVIDROME_WRITES)
+# The kinds of write a mixed-mode cycle applies.
+APPLIED = ("navidrome_add", "navidrome_remove")
+# How long a cutover may stay ``cutting`` before it counts as stuck.
+STUCK_SECONDS = 3600
 # The pending kinds the phase-2 done-when needs at zero; the others are reported only.
 FAILING = ("local_delete", "local_add", "promotion")
 
@@ -146,7 +181,10 @@ def mode() -> str:
 @dataclasses.dataclass
 class Result:
     """One covered playlist's part of a cycle: its *plan*, or why it was *skipped*;
-    *view* the store's view (what the ``.m3u`` holds), *tracks* Navidrome's count."""
+    *view* the store's view (what the ``.m3u`` holds), *tracks* Navidrome's count.
+    For a bound playlist under ``navidrome`` (*mixed*): *read* the tracks the plan
+    was made from, *held* the snapshot it was diffed against, and *applied* what
+    the cycle wrote, by kind."""
 
     name: str
     plan: Plan | None = None
@@ -155,6 +193,10 @@ class Result:
     tracks: int = 0
     ambiguous: int = 0
     owner: str = ""
+    mixed: bool = False
+    read: Sequence[Track] = ()
+    held: Sequence[Held] | None = None
+    applied: dict[str, int] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -186,6 +228,8 @@ class Cycle:
     urls: Mapping[str, str] = dataclasses.field(default_factory=dict)
     nav: Nav | None = None
     mode: str = DRY_RUN
+    # Each library item's file.
+    paths: Mapping[int, Path] = dataclasses.field(default_factory=dict)
 
 
 def coverage(conf: Sequence[config.PlaylistConfig], only: Collection[str] = ()) -> tuple[list[str], dict[str, str]]:
@@ -310,6 +354,7 @@ class Lib:
     folded: Mapping[str, list]
     items: frozenset[int]
     labels: Mapping[int, str]
+    paths: Mapping[int, Path]
 
 
 @contextlib.contextmanager
@@ -319,7 +364,8 @@ def library() -> Iterator[Lib]:
         all_items = lib.all_items()
         yield Lib(ItemIndex(all_items), playlists.by_album_id(all_items),
                   playlists.record_stamps(scan._album_records()), by_fold(all_items),
-                  frozenset(item.id for item in all_items), {item.id: _label(item) for item in all_items})
+                  frozenset(item.id for item in all_items), {item.id: _label(item) for item in all_items},
+                  {item.id: scan._item_path(item) for item in all_items})
 
 
 def retake(name: str, rows: Sequence[Mapping], lib: Lib, nd_music: PurePosixPath) -> list[Held]:
@@ -411,13 +457,14 @@ def read(sync_mode: str = DRY_RUN) -> Cycle:
                 results.append(Result(name, skipped=FAILED))
                 continue
             snapshot = None if held is None else [Held(item, song) for item, song in held]
-            results.append(Result(name, plan=playlist_sync.plan(entries, snapshot, tracks, items),
+            mixed = binding is not None and sync_mode == NAVIDROME
+            results.append(Result(name, plan=playlist_sync.plan(entries, snapshot, tracks, items, mixed=mixed),
                                   view=len(playlist_sync.view_of(entries or [])), tracks=len(tracks),
                                   ambiguous=sum(a for _, a in read_tracks),
-                                  owner=pls.get("ownerName") or ""))
+                                  owner=pls.get("ownerName") or "", mixed=mixed, read=tracks, held=snapshot))
     return Cycle(results, orphans, frozenset(bindings), user, lib.labels, candidates, bindings,
                  {pl.name: pl.url for pl in conf if pl.name in covered},
-                 Nav(url, headers, user, nd_dir, nd_music), sync_mode)
+                 Nav(url, headers, user, nd_dir, nd_music), sync_mode, lib.paths)
 
 
 def commit(cycle: Cycle) -> None:
@@ -432,11 +479,74 @@ def commit(cycle: Cycle) -> None:
             state.drop_snapshots(conn, cycle.orphans)
 
 
-def _items(kind: str, name: str, items: Sequence[int], labels: Mapping[int, str]) -> None:
+def _items(kind: str, name: str, items: Sequence[int | None], labels: Mapping[int, str],
+           tag: str = "SYNC-DRY") -> None:
     for item in items[:LISTED]:
-        logger.info("[SYNC-DRY]   %s %s: %s %s", name, kind, item, labels.get(item, "(not in the library)"))
+        logger.info("[%s]   %s %s: %s %s", tag, name, kind, item, labels.get(item, "(not in the library)"))
     if len(items) > LISTED:
-        logger.info("[SYNC-DRY]   %s %s: … and %d more", name, kind, len(items) - LISTED)
+        logger.info("[%s]   %s %s: … and %d more", tag, name, kind, len(items) - LISTED)
+
+
+def apply(cycle: Cycle) -> None:
+    """Apply the Navidrome writes of *cycle*'s bound playlists (the module's
+    "Mixed mode"), and advance their snapshots.  Never raises: a playlist whose
+    writes fail is skipped (:data:`FAILED`) and left to the next cycle."""
+    nav = cycle.nav
+    assert nav is not None
+    headers = dict(nav.headers)
+    for r in cycle.results:
+        p = r.plan
+        if not r.mixed or p is None or p.taken or halted(p):
+            continue
+        r.applied = dict.fromkeys(APPLIED, 0)
+        if playlist_sync.NAVIDROME_WRITES in p.trips:
+            logger.warning("[SYNC] %s: %d removals are pending, more than %d (%s): nothing is written to its "
+                           "Navidrome playlist", r.name, len(p.remove_at), playlist_sync.MAX_WRITES,
+                           playlist_sync.NAVIDROME_WRITES)
+            continue
+        playlist_id = cycle.bindings[r.name].navidrome_id
+        added: dict[int, str] = {}
+        try:
+            if p.remove_at or p.navidrome_adds:
+                rows = navidrome.playlist_tracks(nav.url, headers, playlist_id)
+                if [row["mediaFileId"] for row in rows] != [t.song for t in r.read]:
+                    logger.info("[SYNC] %s: its Navidrome playlist changed during the cycle; nothing is written to "
+                                "it this cycle", r.name)
+                    r.plan, r.skipped, r.applied = None, CHANGED, None
+                    continue
+                if p.remove_at:
+                    navidrome.remove_tracks(nav.url, headers, playlist_id, [rows[at]["id"] for at in p.remove_at])
+                    r.applied["navidrome_remove"] = len(p.remove_at)
+                for item in p.navidrome_adds:
+                    path = cycle.paths.get(item)
+                    song = None if path is None else navidrome.song_for(nav.url, headers, path, nav.music_dir,
+                                                                        scan.LIBRARY.parent)
+                    if song is not None:
+                        added[item] = song
+                if added:
+                    count = navidrome.add_tracks(nav.url, headers, playlist_id, list(added.values()))
+                    if count != len(added):
+                        raise RuntimeError(f"Navidrome added {count} of {len(added)} song(s)")
+                    r.applied["navidrome_add"] = len(added)
+            waiting = [i for i in p.navidrome_adds if i not in added]
+            snapshot = [Held(h.item, added.get(h.item, h.song)) for h in p.snapshot if h.item not in waiting]
+            if r.held is None or set(snapshot) != set(r.held):
+                with state.session() as conn:
+                    state.save_snapshot(conn, r.name, [(h.item, h.song) for h in snapshot])
+        except Exception:
+            logger.error("[SYNC] %s: writing its Navidrome playlist failed (removed %d, added %d); the next cycle "
+                         "tries again", r.name, r.applied["navidrome_remove"], r.applied["navidrome_add"],
+                         exc_info=True)
+            r.plan, r.skipped, r.applied = None, FAILED, None
+            continue
+        if any(r.applied.values()):
+            logger.info("[SYNC] %s: Navidrome playlist written: added %d, removed %d", r.name,
+                        r.applied["navidrome_add"], r.applied["navidrome_remove"])
+            _items("added", r.name, list(added), cycle.labels, tag="SYNC")
+            _items("removed", r.name, [r.read[at].item for at in p.remove_at], cycle.labels, tag="SYNC")
+        if waiting:
+            logger.info("[SYNC] %s: %d item(s) wait for Navidrome to scan their file before they are added", r.name,
+                        len(waiting))
 
 
 def report(cycle: Cycle, elapsed: float) -> None:
@@ -501,12 +611,18 @@ def push_outcome(outcome: str) -> None:
 
 def push_plans(cycle: Cycle, elapsed: float) -> None:
     """Push job ``music_playlist_sync_ok``: an ``ok`` cycle's plans."""
-    pending, trips, skipped = [], [], []
+    pending, trips, skipped, applied = [], [], [], []
+    now = datetime.now(timezone.utc)
+    stuck = [({"playlist": name}, int(b.state != state.BOUND and b.cut_at is not None
+                                      and (now - b.cut_at).total_seconds() > STUCK_SECONDS))
+             for name, b in sorted(cycle.bindings.items())]
     for r in cycle.results:
         if r.skipped:
             skipped.append(({"playlist": r.name, "reason": r.skipped}, 1))
             continue
         assert r.plan is not None
+        if r.applied is not None:
+            applied += [({"playlist": r.name, "kind": k}, n) for k, n in r.applied.items()]
         trips += [({"playlist": r.name, "rule": rule}, int(rule in r.plan.trips)) for rule in RULES]
         if not halted(r.plan):
             pending += [({"playlist": r.name, "kind": k}, n)
@@ -514,7 +630,8 @@ def push_plans(cycle: Cycle, elapsed: float) -> None:
     lines = _family("music_playlist_sync_last_ok_timestamp_seconds", [({}, int(time.time()))])
     lines += _family("music_playlist_sync_duration_seconds", [({}, round(elapsed, 3))])
     for name, samples in (("music_playlist_sync_pending", pending), ("music_playlist_sync_would_trip", trips),
-                          ("music_playlist_sync_skipped", skipped)):
+                          ("music_playlist_sync_skipped", skipped), ("music_playlist_sync_applied", applied),
+                          ("music_playlist_sync_cutover_stuck", stuck)):
         if samples:
             lines += _family(name, samples)
     metrics._push("\n".join(lines), OK_JOB)
@@ -556,6 +673,8 @@ def run(free: Callable[[], bool], hold: Callable[[], contextlib.AbstractContextM
                         from music_scan import playlist_cutover  # noqa: PLC0415
 
                         playlist_cutover.attempt(cycle, hold)
+                if sync_mode == NAVIDROME:
+                    apply(cycle)
                 commit(cycle)
                 elapsed = time.monotonic() - start
                 report(cycle, elapsed)

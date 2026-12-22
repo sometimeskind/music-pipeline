@@ -79,6 +79,19 @@ Navidrome writes are computed against the current playlist: songs to remove
 (a present track whose item left the view, and every copy of an item after
 its first) and items to add (in the view, held by no track).  Missing and
 unmapped tracks are never written.  Order is not synced (homelab#2361 phase 7).
+
+**Mixed mode** (``plan(mixed=True)``; ``PLAYLIST_SYNC=navidrome``, phase 4): the
+flow applies the Navidrome writes and nothing else, so the Navidrome deltas stay
+pending.  The writes need no change: the merged view already holds the local
+adds and lacks the local deletes, so they bring the store's changes to
+Navidrome without undoing an edit made there.  The snapshot does: the merged
+view would absorb the edit (a deleted track would come back at the next cycle,
+an added one would go), so the mixed snapshot is the merged view with the
+cycle's Navidrome deltas put back: a local delete's row stays as it was, and a
+local add's item stays out.  Every cycle then reports the edit again until
+Spotify writes are on.  One more rule guards the playlist, ``navidrome_writes``:
+more than :data:`MAX_WRITES` removals from it in one cycle, which the flow
+answers by writing nothing to it.
 """
 
 from __future__ import annotations
@@ -94,6 +107,8 @@ MAX_DELETES_PER_HOUR = 5
 PRESENT, UNMAPPED, HIDDEN, LOCAL_DELETE, CONFLICT = "present", "unmapped", "hidden", "local_delete", "conflict"
 # Breaker rules.
 NO_STORE, EMPTY, WRITES, DELETES = "no_store", "empty", "writes", "deletes"
+# Mixed mode's guard on the Navidrome playlist.
+NAVIDROME_WRITES = "navidrome_writes"
 # The key prefix of a promotion's placeholder entry, swapped for the Spotify
 # record once the write returns.
 PROMOTE = "promote:"
@@ -163,9 +178,12 @@ class Plan:
     *adds* are the Navidrome deltas that survived rule 1, and *conflicts* the
     items dropped by it.  *spotify_removes* are the Spotify entry keys to
     remove, one per entry (a duplicate twice); promotions are the ``promote``
-    *adds*.  *entries* is the merged store (promotion placeholders keyed
-    :data:`PROMOTE`), *view* its items, *snapshot* what the next cycle diffs
-    against once the writes are applied."""
+    *adds*.  *navidrome_removes* are the songs to remove and *remove_at* the
+    same tracks as indexes into the cycle's tracks (a song can be there twice);
+    *navidrome_adds* the items to add.  *entries* is the merged store
+    (promotion placeholders keyed :data:`PROMOTE`), *view* its items,
+    *snapshot* what the next cycle diffs against once the writes are applied:
+    the row of an item in *navidrome_adds* stands only once it was added."""
 
     trips: list[str] = dataclasses.field(default_factory=list)
     taken: bool = False
@@ -176,6 +194,7 @@ class Plan:
     spotify_removes: list[str] = dataclasses.field(default_factory=list)
     navidrome_adds: list[int] = dataclasses.field(default_factory=list)
     navidrome_removes: list[str] = dataclasses.field(default_factory=list)
+    remove_at: list[int] = dataclasses.field(default_factory=list)
     entries: list[Entry] = dataclasses.field(default_factory=list)
     view: list[int] = dataclasses.field(default_factory=list)
     snapshot: list[Held] = dataclasses.field(default_factory=list)
@@ -289,12 +308,14 @@ def plan(
     library: Collection[int],
     spotify: Sequence[Entry] | None = None,
     recent_deletes: int = 0,
+    mixed: bool = False,
 ) -> Plan:
     """Merge one playlist's cycle.  *store*: its store's entries (None: no
     store); *snapshot*: the last applied cycle's (None: none yet); *tracks*:
     the Navidrome playlist now; *library*: every beets item ID; *spotify*: the
     Spotify list now (None: not read, so no Spotify deltas); *recent_deletes*:
-    the Spotify removals applied in the last hour."""
+    the Spotify removals applied in the last hour; *mixed*: only the Navidrome
+    writes will be applied (the module's "Mixed mode")."""
     if store is None:
         return Plan(trips=[NO_STORE])
     ours = [e for e in store if not e.local]
@@ -354,7 +375,7 @@ def plan(
         if t.missing and t.item is not None:
             stale.setdefault(t.item, t.song)
     songs: dict[int, str] = {}
-    for t in tracks:
+    for at, t in enumerate(tracks):
         item = t.mapped
         if item is None:
             continue
@@ -362,8 +383,14 @@ def plan(
             songs[item] = t.song
         else:
             out.navidrome_removes.append(t.song)
+            out.remove_at.append(at)
     out.navidrome_adds = [i for i in out.view if i not in songs and i not in stale]
     out.snapshot = [Held(i, songs[i] if i in songs else stale.get(i)) for i in out.view]
+    if mixed:
+        added, deleted = {a.item for a in out.adds}, set(out.local_deletes)
+        out.snapshot = [h for h in out.snapshot if h.item not in added] + [h for h in snapshot if h.item in deleted]
+        if len(out.navidrome_removes) > MAX_WRITES:
+            out.trips.append(NAVIDROME_WRITES)
 
     if out.spotify_writes > MAX_WRITES:
         out.trips.append(WRITES)
