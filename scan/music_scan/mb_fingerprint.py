@@ -458,12 +458,16 @@ def refreshed_title(item, recording_title: str, disambiguation: str) -> str:
     dropped) and names no version the recording doesn't
     (:func:`~music_scan.identity.other_version`).
     A track imported before #398 still carries the guess's title, and the
-    guess's song name or its "(5.1 mix)" gives that away."""
+    guess's song name or its "(5.1 mix)" gives that away.  A blank title (an
+    untagged file's) is no title to keep, so the recording's fills it
+    (homelab#4246); one in another script isn't blank and stays."""
     from music_scan.identity import different_song, other_version  # noqa: PLC0415
 
     title = item.get("title") or ""
     if not recording_title or item.get("via") != "usenet":
         return recording_title or title
+    if not title.strip():
+        return recording_title
     if different_song(title, recording_title) or other_version(title, recording_title, disambiguation):
         return recording_title
     return title
