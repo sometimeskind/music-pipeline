@@ -109,6 +109,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
 
     steps:
       - name: Checkout
@@ -226,6 +228,49 @@ jobs:
           pip install -r tests/requirements.txt
           SERVICE_IMAGE=music-pipeline:ci-local pytest tests/ -m "not auth" -v
 
+      - name: Output registry digest
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: digest
+        env:
+          SHA: ${{ github.sha }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          TAG=sha-$(echo "$SHA" | cut -c1-7)
+          DIGEST=$(docker buildx imagetools inspect "ghcr.io/$OWNER/music-pipeline:$TAG" --format '{{.Manifest.Digest}}')
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "ghcr.io/$OWNER/music-pipeline:$TAG@$DIGEST"
+
+  # Signed provenance for the pushed image: which commit and workflow run built the digest
+  # (sometimeskind/homelab#3152). A job of its own, so no pull request run and no build step holds
+  # id-token, and a failed attestation is run again without building a new digest.
+  # Whatever runs here can sign provenance as this repo: only actions/attest, pinned by commit.
+  # The digest is the registry's: with load and push in one build, the build step's own digest
+  # output is not the pushed index, which is what the cluster pins.
+  attest:
+    name: Attest image provenance (service)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build-and-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+      attestations: write
+      packages: write
+
+    steps:
+      # For push-to-registry below.
+      - name: Log in to GitHub Container Registry
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/music-pipeline
+          subject-digest: ${{ needs.build-and-check.outputs.digest }}
+          push-to-registry: true
+
   # The Music MCP adapter image (mcp/, homelab#2412). Small and separate from the service
   # image: built when mcp/ or this workflow changed, published on main.
   build-mcp:
@@ -235,6 +280,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
 
     steps:
       - name: Checkout
@@ -312,6 +359,44 @@ jobs:
           assert os.getuid() == 65532;
           m = build_server(None, lambda: None);
           print(sorted(t.name for t in asyncio.run(m.list_tools())))"
+
+      - name: Output registry digest
+        if: steps.gate.outputs.build == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: digest
+        env:
+          SHA: ${{ github.sha }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          TAG=sha-$(echo "$SHA" | cut -c1-7)
+          DIGEST=$(docker buildx imagetools inspect "ghcr.io/$OWNER/music-mcp:$TAG" --format '{{.Manifest.Digest}}')
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "ghcr.io/$OWNER/music-mcp:$TAG@$DIGEST"
+
+  # As attest, for the music-mcp image, when this run built one.
+  attest-mcp:
+    name: Attest image provenance (music-mcp)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.build-mcp.outputs.digest != ''
+    needs: build-mcp
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+      attestations: write
+      packages: write
+
+    steps:
+      # For push-to-registry below.
+      - name: Log in to GitHub Container Registry
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/music-mcp
+          subject-digest: ${{ needs.build-mcp.outputs.digest }}
+          push-to-registry: true
 
   # A job of its own: read-only token, no secrets, no registry login (sometimeskind/homelab#3153).
   # Threshold: trivy.yaml. Accepted findings: .trivyignore.yaml. Every scan runs even when an
