@@ -6,7 +6,9 @@ on:
     paths: ["service/**", "fetch/**", "scan/**", "scripts/**", "tests/**", "config/**", "compose.yml", "justfile", "mcp/**", ".github/workflows/service.yml", "trivy.yaml", ".trivyignore.yaml"]
   pull_request:
     branches: [main]
-    paths: ["service/**", "fetch/**", "scan/**", "scripts/**", "tests/**", "config/**", "compose.yml", "justfile", "mcp/**", ".github/workflows/service.yml", "trivy.yaml", ".trivyignore.yaml"]
+    # dependabot.yml only here: Unit Tests is a required check, so a PR that touches nothing
+    # listed never gets it and can't merge.
+    paths: ["service/**", "fetch/**", "scan/**", "scripts/**", "tests/**", "config/**", "compose.yml", "justfile", "mcp/**", ".github/workflows/service.yml", "trivy.yaml", ".trivyignore.yaml", ".github/dependabot.yml"]
 
 # A second push to a PR cancels the run it supersedes instead of billing both.
 # Pushes to main are never cancelled: those publish the image (#318).
