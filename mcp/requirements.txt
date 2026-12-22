@@ -2,5 +2,5 @@ fastmcp==4.2.9
 py-key-value-aio[postgresql]==0.5.0
 asyncpg==0.32.0
 httpx==0.29.0
-prometheus-client==0.26.0
+prometheus-client==0.27.0
 cryptography==51.0.1
