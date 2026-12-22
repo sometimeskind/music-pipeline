@@ -3,15 +3,17 @@ name: CI
 on:
   push:
     branches: [main]
-    paths: ["service/**", "fetch/**", "scan/**", "scripts/**", "tests/**", "config/**", "compose.yml", "justfile", "mcp/**", ".github/workflows/service.yml"]
+    paths: ["service/**", "fetch/**", "scan/**", "scripts/**", "tests/**", "config/**", "compose.yml", "justfile", "mcp/**", ".github/workflows/service.yml", "trivy.yaml", ".trivyignore.yaml"]
   pull_request:
     branches: [main]
-    paths: ["service/**", "fetch/**", "scan/**", "scripts/**", "tests/**", "config/**", "compose.yml", "justfile", "mcp/**", ".github/workflows/service.yml"]
+    paths: ["service/**", "fetch/**", "scan/**", "scripts/**", "tests/**", "config/**", "compose.yml", "justfile", "mcp/**", ".github/workflows/service.yml", "trivy.yaml", ".trivyignore.yaml"]
+  workflow_dispatch:
 
 # A second push to a PR cancels the run it supersedes instead of billing both.
 # Pushes to main are never cancelled: those publish the image (#318).
 concurrency:
-  group: ci-${{ github.ref }}
+  # A manual run gets its own group: in main's it would replace a queued run that publishes.
+  group: ci-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && '-manual' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -310,3 +312,48 @@ jobs:
           assert os.getuid() == 65532;
           m = build_server(None, lambda: None);
           print(sorted(t.name for t in asyncio.run(m.list_tools())))"
+
+  # A job of its own: read-only token, no secrets, no registry login (sometimeskind/homelab#3153).
+  # Threshold: trivy.yaml. Accepted findings: .trivyignore.yaml. Every scan runs even when an
+  # earlier one found something, so one run lists all findings.
+  vuln-scan:
+    name: Vulnerability scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      TRIVY_VERSION: "0.77.0"
+      TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Trivy (pinned release, checked by SHA-256)
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/trivy.tgz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  $RUNNER_TEMP/trivy.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin" && tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$RUNNER_TEMP/bin" trivy
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # The images build-and-check and build-mcp publish: same context, file and target.
+      - name: Build the service image for the scan
+        run: docker build --target prod -f service/Dockerfile -t vuln-scan-service:local .
+
+      - name: Build the music-mcp image for the scan
+        run: docker build --target prod -t vuln-scan-mcp:local mcp
+
+      - name: Scan dependency files
+        run: trivy fs .
+
+      - name: Scan the service image
+        if: ${{ !cancelled() }}
+        run: trivy image vuln-scan-service:local
+
+      - name: Scan the music-mcp image
+        if: ${{ !cancelled() }}
+        run: trivy image vuln-scan-mcp:local
