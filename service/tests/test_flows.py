@@ -1501,6 +1501,7 @@ def test_album_completion_wires_the_release_hooks():
         events.append(("rest", hooks["import_rest"]("keep", "Job")))
         events.append(("identify", hooks["identify"]("/x")))
         events.append(("format", hooks["one_format"]("/x", "K")))
+        events.append(("apart", hooks["set_apart"]("/x", "K", {"name": "Album"})))
         return albums.IMPORTED
 
     title = MagicMock(title="Juicy", length=241.5)
@@ -1512,6 +1513,7 @@ def test_album_completion_wires_the_release_hooks():
          patch.object(release, "import_rest", return_value=1) as rest, \
          patch.object(release, "identify", return_value={"missing": 0}), \
          patch.object(release, "one_format", return_value=None), \
+         patch.object(release, "set_apart", return_value=None) as apart, \
          patch.object(flows.scan, "regen_playlists", side_effect=lambda: events.append("m3u")), \
          patch.object(flows, "concurrency"):
         _, _, complete = flows._album_library_hooks(lib)
@@ -1519,7 +1521,8 @@ def test_album_completion_wires_the_release_hooks():
         assert complete(state, albums.Completion(nzo_id="n", ok=True, path="x")) == albums.IMPORTED
 
     assert events == [("claim", [albums.Claimed("Juicy", 241.5)]), "m3u", ("retire", 2), ("rest", 1), ("identify", {"missing": 0}),
-                      ("format", None)]
+                      ("format", None), ("apart", None)]
+    assert apart.call_args.args == ("/x", "K", {"name": "Album"})
     # The import's start is saved before beets runs (homelab#2603).
     assert kw["save"] == state.save
     assert claim.call_args.args[1:] == ("keep", 100.0, "K", "r1", "Job")

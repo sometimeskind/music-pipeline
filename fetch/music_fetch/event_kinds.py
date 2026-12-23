@@ -62,8 +62,10 @@ KINDS: dict[str, Kind] = {
                         (*_RECORD, "why", "reposts", "missing", "lacking", "kept", "found", "total", *_JUDGED)),
     "import_wrong": Kind(ALBUM, "[WRONG]: a download that is not the album asked for; data.files_group is the "
                                 "release group its files identify as, when an album request's record refused it "
-                                "for that (homelab#2691).",
-                         (*_RECORD, "release", "guid", "found", "items", "total", "files_group", *_JUDGED)),
+                                "for that (homelab#2691).  others of its files belong to other artists' albums, "
+                                "when that refused it before the import (homelab#4272).",
+                         (*_RECORD, "release", "guid", "found", "items", "total", "files_group", "files", "others",
+                          "albums", *_JUDGED)),
     "import_other_group": Kind(ALBUM, "[GROUP]: an album imported whose files identify as another release group "
                                       "(data.files_group) than its record's, which no album request holds "
                                       "(homelab#2691): kept, and the resolve pass judges the record's group again.",
@@ -74,6 +76,10 @@ KINDS: dict[str, Kind] = {
     "format_dropped": Kind(ALBUM, "[FORMAT]: a job held the same tracks in several formats; kept is the one "
                                   "imported, dropped the rest, moved to quarantine/replaced/retired/.",
                            (*_RECORD, "release", "kept", "dropped", "tracks")),
+    "others_dropped": Kind(ALBUM, "[OTHERS]: others of a job's files belong to other artists' albums (data.albums) by "
+                                  "their own tags; not imported, moved to quarantine/replaced/retired/ "
+                                  "(homelab#4272).",
+                           (*_RECORD, "release", "files", "others", "albums")),
     # --- The release check and the duplicate tools (music_scan.release, dupes, canon) ---
     "retire": Kind(ITEM, "[RETIRE]: an item of a release the album no longer keeps, retired; the IDs it "
                          "handed over in ids_to and the taken fields.  origin chosen: a person retired it "
