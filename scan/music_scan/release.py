@@ -13,8 +13,11 @@ record is that album, imported whole.  This module holds the library side of
   but unmatched is not missing.  It runs ``beet``'s own config and plugins in
   a subprocess (``python -m music_scan.release <dir>``), so beets' global state
   stays out of the service.
+- :func:`set_apart` takes the files of other artists' albums out of a job, or
+  finds that they are most of it, before anything else reads the job
+  (homelab#4272).
 - :func:`one_format` keeps the best format of a job that holds the same tracks
-  in several, before anything reads the job (homelab#2671).
+  in several, before the job is matched or imported (homelab#2671).
 - :func:`import_rest` imports, as they are, the release's files the singleton
   import couldn't match and left in ``quarantine/usenet/<playlist>/<job>/``:
   every audio file of the release is part of the album.
@@ -403,17 +406,91 @@ def one_format(job: Path, key: str, replaced_dir: Path | None = None, read=_sour
         logger.info("[FORMAT] %s holds %s, but %s; importing them all", job.name,
                     " and ".join(name for name, _ in ranked), why)
         return None
+    _retire_files([source.path for _, files in ranked[1:] for source in files], key, replaced_dir)
+    return {"kept": _describe(*ranked[0]), "dropped": [_describe(*item) for item in ranked[1:]], "tracks": len(best)}
+
+
+def _retire_files(files: list[Path], key: str, replaced_dir: Path | None) -> None:
+    """Move a job's *files* that album *key* doesn't import to ``retired/`` under *replaced_dir*."""
     if replaced_dir is None:
         from music_scan.audit import REPLACED as replaced_dir  # noqa: PLC0415
     from music_scan.dupes import _free  # noqa: PLC0415
 
-    for _, files in ranked[1:]:
-        for source in files:
-            # Not a bare number: the purge reads a leading number as the item this file was.
-            dest = _free(replaced_dir / RETIRED / f"album{key}-{source.path.name}")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(source.path), dest)
-    return {"kept": _describe(*ranked[0]), "dropped": [_describe(*item) for item in ranked[1:]], "tracks": len(best)}
+    for f in files:
+        # Not a bare number: the purge reads a leading number as the item this file was.
+        dest = _free(replaced_dir / RETIRED / f"album{key}-{f.name}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(f), dest)
+
+
+# Which disc of an album a tag names (``Disc 2``, ``CD1``): the discs are one album.
+_DISC_NUMBER = re.compile(r"\b(?:cd|disc|disk)\s*\d+\b", re.IGNORECASE)
+
+
+def _album_name(name: str | None) -> tuple[str, ...]:
+    """The words that tell album *name* from another's: no edition or soundtrack notes,
+    articles or disc number.  Empty when words can't speak for it: no name, or another
+    script's."""
+    from music_fetch.usenet import _ARTICLES, _NOTE_WORDS, clean_album, latin, words  # noqa: PLC0415
+
+    if not name or not latin(name):
+        return ()
+    found = tuple(words(_DISC_NUMBER.sub(" ", clean_album(name))))
+    return tuple(w for w in found if w not in _ARTICLES | _NOTE_WORDS) or found
+
+
+def _file_credit(tags: _Tags):
+    """Everyone a file's own tags credit, artist and album artist.  Various Artists as one of
+    the two is no one: the other still names the artist."""
+    from music_fetch.usenet import normalise  # noqa: PLC0415
+    from music_scan.identity import NO_ARTIST, Credit  # noqa: PLC0415
+
+    names = (tags.get("artist"), tags.get("albumartist"))
+    return Credit(tuple(dict.fromkeys(n for n in names if n and normalise(n) not in NO_ARTIST)))
+
+
+def _album_credit(record: dict):
+    """Everyone album *record* credits: its artists and its tracks'."""
+    from music_fetch.albums import album_tracks  # noqa: PLC0415
+    from music_scan.identity import Credit  # noqa: PLC0415
+
+    names = [record.get("artist"), *(record.get("artists") or ()),
+             *(t[1] for t in album_tracks(record) if len(t) > 1)]
+    return Credit(tuple(dict.fromkeys(n for n in names if n)))
+
+
+def set_apart(job: Path, key: str, record: dict, replaced_dir: Path | None = None, read=None) -> dict | None:
+    """Take the files of other artists' albums out of album *record*'s job (homelab#4272), and
+    return ``{"files": n, "others": n, "albums": […], "refused": bool}``; ``None`` when it
+    holds none.  Some uploads hold many albums under one album's name: imported whole, each
+    file becomes the album's, and supersedes the copy on the album it belongs to.
+
+    A file is another album's only when its own tags name both another album than the
+    record's (:func:`_album_name`) and an artist who is none of the album's or its tracks'
+    (:func:`music_scan.identity.different_artist`, which never calls two names different
+    when it can't tell).  So a guest's track on the album stays, and so do the artist's
+    other albums, an untagged file and every file of a Various Artists record.  A job whose
+    files all name one album is one album, whatever its tags call it: the titles judge it.
+
+    When they are most of the job's files the release is ``refused``, and nothing moves.
+    Fewer go to ``retired/`` under *replaced_dir*, as :func:`one_format`'s do, so
+    ``keep_quarantined`` can rescue a file until the purge deletes it."""
+    from music_scan.identity import different_artist  # noqa: PLC0415
+
+    own, artists = _album_name(record.get("name")), _album_credit(record)
+    files = audio_files(job)
+    tags = {f: found for f in files if (found := (read or _album_tags)(f)) is not None}
+    named = {f: album for f, t in tags.items() if (album := _album_name(t.get("album")))}
+    if not own or len(set(named.values())) < 2:
+        return None
+    others = [f for f, album in named.items() if album != own and different_artist(_file_credit(tags[f]), artists)]
+    if not others:
+        return None
+    refused = len(others) * 2 > len(files)
+    if not refused:
+        _retire_files(others, key, replaced_dir)
+    albums = {f"{tags[f].get('albumartist') or tags[f].get('artist')} — {tags[f].get('album')}" for f in others}
+    return {"files": len(files), "others": len(others), "albums": sorted(albums), "refused": refused}
 
 
 def claim(items, playlist: str, since: float, key: str, guid: str, job: str) -> list:

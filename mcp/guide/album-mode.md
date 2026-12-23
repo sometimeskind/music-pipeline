@@ -43,16 +43,18 @@ grabbed for 12 h. `SabnzbdQueueStalled` fires after 2 h with nothing downloaded.
 
 ## 4. A download doesn't import
 
-Search the album's name in the log. A job holding the same tracks in two formats logs `[FORMAT]` first:
-the best format is imported and the rest wait in `quarantine/replaced/retired/`, where `keep_quarantined`
-rescues a file until the purge. The import's event (`album_history`) says which MusicBrainz release the files are in `data.identified`
+Search the album's name in the log. A job holding other artists' albums beside the album logs `[OTHERS]`
+first (its event names the albums in `data.albums`): those files are not imported. One holding the same
+tracks in two formats logs `[FORMAT]`: the best format is imported. Either way the rest wait in
+`quarantine/replaced/retired/`, where `keep_quarantined` rescues a file until the purge. The import's event (`album_history`) says which MusicBrainz release the files are in `data.identified`
 (`null`: none close enough) and how many files beets couldn't match and imported as they are in
 `data.as_is`, then one outcome:
 
 - `[DONE]`: imported. `[RETIRE]` lines before canon's `[RETAG]` are older copies moving to
   `quarantine/replaced/`. `[LOCAL]` keeps copies the release lacks as extras.
 - `[WRONG]`: the release is blocklisted and the next tick grabs the next one, up to 3
-  releases. Then the album is `failed` and falls back to spotdl. `[INCOMPLETE]`: the copy is
+  releases. Then the album is `failed` and falls back to spotdl. A download mostly of other
+  artists' albums is one, with nothing imported (`data.others` of `data.files`). `[INCOMPLETE]`: the copy is
   kept while a more complete copy of the same edition is tried (not a repost of it: `-1`,
   `-FTP`). Once a retry lacks the same tracks, the edition lacks them: the kept copy is the
   album (`[DONE] … the edition lacks them`, its event's `why`). No action for either.

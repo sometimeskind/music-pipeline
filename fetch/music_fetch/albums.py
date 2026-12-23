@@ -1816,6 +1816,34 @@ def keep_one_format(one_format: OneFormat | None, job: Path, key: str, record: d
            tracks=choice["tracks"])
 
 
+def keep_own_files(set_apart: SetApart | None, job: Path, key: str, record: dict, label: str) -> dict | None:
+    """Run *set_apart* on *job* and record the files it took out.  Returns its finding when
+    other albums' files are most of the job, which is then no copy of the album, else None.
+    A failure imports the job as it is, judged by its titles alone."""
+    if set_apart is None:
+        return None
+    try:
+        found = set_apart(job, key, record)
+    except Exception:
+        logger.exception("[OTHERS] %s: looking for other albums' files in %s failed; importing it as it is",
+                         label, job.name)
+        return None
+    if found is None or found["refused"]:
+        return found
+    message = (f"[OTHERS] {label}: {found['others']} of {job.name}'s {found['files']} file(s) are other artists' "
+               f"albums ({_some(found['albums'])}); not imported → quarantine/replaced/retired/")
+    logger.info("%s", message)
+    _event("others_dropped", key, record, message, release=job.name, files=found["files"], others=found["others"],
+           albums=found["albums"])
+    return None
+
+
+def _some(names: list[str], most: int = 5) -> str:
+    """The first *most* of *names*, and how many more there are."""
+    more = f" and {len(names) - most} more" if len(names) > most else ""
+    return "; ".join(names[:most]) + more
+
+
 class ImportDeferred(Exception):
     """*import_inbox* could not judge the release: a service it needs, such as
     MusicBrainz, was unavailable (#264).  Retried without blame, up to
@@ -1828,6 +1856,10 @@ Identify = Callable[[Path], "dict | None"]
 # one_format(job dir, key): drop the lesser formats of a job holding the same tracks in
 # several (homelab#2671): {"kept": …, "dropped": […], "tracks": n}, or None if nothing went.
 OneFormat = Callable[[Path, str], "dict | None"]
+# set_apart(job dir, key, record): take other artists' albums' files out of the job, unless
+# they are most of it (homelab#4272): {"files": n, "others": n, "albums": […], "refused": bool},
+# or None if there are none.
+SetApart = Callable[[Path, str, dict], "dict | None"]
 
 
 class Claimed(NamedTuple):
@@ -1980,6 +2012,7 @@ def complete(
     import_rest: Callable[[str, str], int] | None = None,
     save: Callable[[], None] | None = None,
     one_format: OneFormat | None = None,
+    set_apart: SetApart | None = None,
     place: Callable[[str, str, float, str | None], None] | None = None,
     complete_root: Path = USENET_COMPLETE,
     inbox_root: Path = USENET_INBOX,
@@ -1991,7 +2024,8 @@ def complete(
     The album is the unit (#279): the whole release is the album, whatever its
     tracklist.  The job dir moves to ``inbox/usenet/<playlist>/``, without
     the byte-identical copies its unpack made (:func:`drop_copies`,
-    homelab#2636) and, when it holds the same tracks in several formats, the
+    homelab#2636), the files of other artists' albums (*set_apart*,
+    homelab#4272) and, when it holds the same tracks in several formats, the
     lesser ones (*one_format*, homelab#2671); *identify* matches it as a whole to a MusicBrainz release first (the files' own
     edition, and how many of that release's tracks have no file).
     *import_inbox* runs the beets import of that folder alone (homelab#2751:
@@ -2000,6 +2034,10 @@ def complete(
     *claim* stamps the release's items with the album record and the release,
     and the import is judged:
 
+    - a release most of whose files are other artists' albums, by their own
+      tags (*set_apart*, homelab#4272), is another album however many of the
+      album's titles it holds (``[WRONG]``): it is blocklisted, and none of
+      it is imported;
     - a release whose items are no album's tracks (:func:`not_tracks`): one
       with no title (homelab#2687), or a few files each far longer than a
       track, unsplit disc images (homelab#2688), fails like a broken download
@@ -2088,13 +2126,16 @@ def complete(
         # Before identify, so the completeness check counts each track once
         # too; a retry finds them gone already.
         drop_copies(dest, label)
-        keep_one_format(one_format, dest, key, record, label)
+        # Before the formats are compared: another album's file has no twin among the album's.
+        pack = keep_own_files(set_apart, dest, key, record, label)
+        if pack is None:
+            keep_one_format(one_format, dest, key, record, label)
         identity = None
         if "import_identity" in record:
             # Judged on the first try's files: those beets imported are gone from the dir.
             identity = record["import_identity"]
             judged["identified"] = _identified(identity)
-        elif identify is not None:
+        elif identify is not None and pack is None:
             try:
                 identity = record["import_identity"] = identify(dest)
             except Exception:
@@ -2105,9 +2146,10 @@ def complete(
                 _save_import(save, label)
         gave_up = ""  # why a retried import now counts against the release
         try:
-            import_inbox(dest)
-            if import_rest is not None:
-                judged["as_is"] = import_rest(first, job_name) or 0
+            if pack is None:
+                import_inbox(dest)
+                if import_rest is not None:
+                    judged["as_is"] = import_rest(first, job_name) or 0
         except ImportDeferred as exc:
             record["import_deferrals"] = record.get("import_deferrals", 0) + 1
             if record["import_deferrals"] <= MAX_IMPORT_DEFERRALS:
@@ -2142,6 +2184,14 @@ def complete(
         files = other_group(record, identity)
         if gave_up:
             reason = gave_up
+        elif pack is not None:
+            # Nothing of it was imported; what an interrupted try did import is rolled back below.
+            reason = f"{blocklist.ANOTHER_ALBUM}{pack['others']} of its {pack['files']} file(s) are other " \
+                     "artists' albums"
+            logger.warning("[WRONG] %s: %s is %s (%s)", label, job_name, reason, _some(pack["albums"]))
+            _event("import_wrong", key, record, f"[WRONG] {label}: {job_name} is {reason}", release=title,
+                   guid=guid, items=len(titles), files=pack["files"], others=pack["others"], albums=pack["albums"],
+                   **judged)
         elif not titles:
             reason = "beets imported none of its files"
         elif unfit := not_tracks(record, claimed):

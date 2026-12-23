@@ -939,6 +939,11 @@ def _album_library_hooks(lib, shared: _TickLibrary | None = None):
 
         return release.one_format(folder, key)
 
+    def set_apart(folder, key: str, record: dict) -> dict | None:
+        from music_scan import release  # noqa: PLC0415
+
+        return release.set_apart(folder, key, record)
+
     def place(playlist: str, key: str, since: float, release: str | None) -> None:
         # Before tag_ids (homelab#2680): the release's items imported at track 0 take the
         # slot and recording their fingerprint names on the files' release, so the number
@@ -1025,7 +1030,7 @@ def _album_library_hooks(lib, shared: _TickLibrary | None = None):
         # save: the import's start is in the database before beets runs (homelab#2603).
         status = albums.complete(state, completion, import_inbox, claim, add_source, tag_ids, retire,
                                  identify=identify, import_rest=import_rest, save=state.save, one_format=one_format,
-                                 place=place)
+                                 set_apart=set_apart, place=place)
         if imported:
             _after_album_import()
         shared.drop()

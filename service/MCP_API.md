@@ -135,6 +135,8 @@ A track the import's duplicate check imports beside a library item is `import_al
 
 A job that held the same tracks in several formats, of which only the best was imported, is `format_dropped` on the album (homelab#2671): `data.kept`, `data.dropped` (each a format and its mean bitrate), `data.tracks` and `data.release`. An uncertain job imports every file and records no event, only a `[FORMAT]` log line.
 
+A job that held other artists' albums beside the album is `others_dropped` on the album (homelab#4272): `data.others` of its `data.files` audio files were not imported, `data.albums` names the albums their tags give, and `data.release` the job. When they are most of the job the release is refused instead: an `import_wrong` with the same three fields and no `data.found`.
+
 When the event store can't be read (unset, or the database is down): `503 {"status": "unavailable", "error": "…"}`.
 
 ### `GET /mcp-api/album_history?query=Q[&since=T][&offset=N]` (`album_history`)
