@@ -54,6 +54,22 @@ def test_an_album_mostly_by_others_is_a_compilation_in_all_but_name() -> None:
     assert report.flagged == [] and report.mostly_others == 3
 
 
+def test_an_album_mostly_by_others_is_named_most_artists_first(caplog) -> None:
+    """homelab#4272: album 3990 held 322 items by 26 other artists, and the audit only counted them."""
+    pack = [_item(n, f"Artist{n}", albumartist="", album="69 Love Songs", record="3990") for n in range(1, 4)]
+    pack.append(_item(4, "The Magnetic Fields", albumartist="The Magnetic Fields", album="69 Love Songs", record="3990"))
+    mix = [_item(n, name, albumartist="DJ Curator", album="Mix", record=None) for n, name in ((5, "One"), (6, "Two"))]
+    report = artists.audit([*mix, *pack], {"3990": {"artist": "The Magnetic Fields", "name": "69 Love Songs"}})
+    with caplog.at_level(logging.INFO, logger="music_scan.artists"):
+        artists.log_report(report)
+    lines = [r.getMessage() for r in caplog.records if "[OTHERS]" in r.getMessage()]
+    why = "a compilation, or a download of several albums filed as one"
+    assert lines == [
+        f"[OTHERS] The Magnetic Fields — 69 Love Songs (record 3990): 3 of 4 item(s) by 3 other artists: {why}",
+        f"[OTHERS] DJ Curator — Mix: 2 of 2 item(s) by 2 other artists: {why}"]
+    assert "6 on albums mostly by others" in caplog.text
+
+
 def test_one_other_artist_is_listed_however_small_the_album() -> None:
     """A loose track with a wrong match is the whole of its album."""
     report = artists.audit([_item(1, "5000 Volts", record=None)], {})

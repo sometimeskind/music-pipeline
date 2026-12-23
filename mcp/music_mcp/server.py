@@ -410,7 +410,8 @@ def build_server(
         """music-audit-artists: items whose artist shares nothing with their album's artist, by album,
         each with its fix, and the count. Compilations are left out, and names words can't compare
         (another script, no tag) are counted, not listed. The fix is the item's: recording_candidates,
-        then set_recording."""
+        then set_recording. An album mostly by other artists is named without its items ([OTHERS]): a
+        compilation in all but name, or a download of several albums filed as one."""
         return await run("audit_artists", {})
 
     @mcp.tool(annotations={"readOnlyHint": True})
