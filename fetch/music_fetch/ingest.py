@@ -69,6 +69,8 @@ def classify_failure(error_msg: str) -> str:
         return "spotify_rate_limited"
     if re.search(r"spotifyerror|invalid credentials", msg):
         return "auth_spotify"
+    if "sign in to confirm your age" in msg:
+        return "age_restricted"
     if re.search(r"http error 403|sign in to confirm|cookies", msg):
         return "auth_youtube"
     if re.search(r"429|too many requests", msg):
