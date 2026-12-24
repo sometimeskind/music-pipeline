@@ -518,7 +518,9 @@ def regen_playlists(metrics: ScanMetrics | None = None) -> dict[str, int]:
     playlist that lists it at the next scan, with no download and no tag
     write (#228).  *metrics*, when given (the scan), takes the empty-slot
     count per playlist, and the state's ``empty-slots`` document the first
-    :data:`EMPTY_SLOTS_LISTED` empty entries of each.
+    :data:`EMPTY_SLOTS_LISTED` empty entries of each.  Neither counts an
+    imported album's entry left empty for good (homelab#2703,
+    :func:`_settled_entries`); the document gives their number as ``settled``.
 
     An ``album`` playlist lists every local track of every album on it instead
     (#268, :func:`playlists.album_paths`).  A playlist whose store fails is
@@ -542,13 +544,16 @@ def regen_playlists(metrics: ScanMetrics | None = None) -> dict[str, int]:
 
     counts: dict[str, int] = {}
     empty: dict[str, int] = {}
+    settled: dict[str, int] = {}
     missing: dict[str, list[str]] = {}
     with MusicLibrary(LIBRARY_DB) as lib:
         all_items = lib.all_items()
         library = ItemIndex(all_items)
         by_album = playlists.by_album_id(all_items)
         by_record = playlists.by_stamp(all_items)
-        stamps = playlists.record_stamps(_album_records())
+        records = _album_records()
+        stamps = playlists.record_stamps(records)
+        done = _settled_entries(all_items, records) if metrics is not None else frozenset()
         queue: list[Path] | None = None
         try:
             queue = later_view(library, by_album, by_record)
@@ -570,15 +575,30 @@ def regen_playlists(metrics: ScanMetrics | None = None) -> dict[str, int]:
                 continue
             if name not in bound:
                 counts[name] = _write_m3u(name, paths)
-            empty[name] = playlists.empty_slots(slots)
-            missing[name] = [f"{s.entry.artist} — {s.entry.name}" for s in slots if s.item is None]
+            empty[name] = playlists.empty_slots(slots, done)
+            settled[name] = playlists.empty_slots(slots) - empty[name]
+            missing[name] = [f"{s.entry.artist} — {s.entry.name}" for s in slots
+                             if s.item is None and s.entry.song_id not in done]
         if queue is not None and (queue or (PLAYLISTS / f"{later_queue.PLAYLIST}.m3u").exists()):
             counts[later_queue.PLAYLIST] = _write_m3u(later_queue.PLAYLIST, queue)
 
     if metrics is not None:
         metrics.slots_empty = empty
-        _save_empty_slots(empty, missing)
+        _save_empty_slots(empty, missing, settled)
     return counts
+
+
+def _settled_entries(items: list, records: dict[str, dict]) -> frozenset[str]:
+    """The imported albums' entries left empty for good (homelab#2703,
+    :func:`music_scan.backfill.settled_entries`); none when they can't be
+    worked out, so every empty entry counts, as before."""
+    from music_scan.backfill import settled_entries  # noqa: PLC0415
+
+    try:
+        return settled_entries(items, records)
+    except Exception:
+        logger.warning("Could not work out the settled empty entries; every empty entry counts", exc_info=True)
+        return frozenset()
 
 
 def _write_m3u(name: str, paths: list[Path]) -> int:
@@ -633,10 +653,12 @@ def later_paths(found: list[tuple[str, dict]], library: ItemIndex, by_album: dic
     return paths
 
 
-def _save_empty_slots(empty: dict[str, int], missing: dict[str, list[str]]) -> None:
-    """Best-effort: a playlist's slots are only ever reported, never acted on."""
+def _save_empty_slots(empty: dict[str, int], missing: dict[str, list[str]], settled: dict[str, int]) -> None:
+    """Best-effort: a playlist's slots are only ever reported, never acted on.
+    ``total`` and ``entries`` leave the settled entries out; ``settled`` counts them."""
     report = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-              "playlists": {name: {"total": n, "entries": missing.get(name, [])[:EMPTY_SLOTS_LISTED]}
+              "playlists": {name: {"total": n, "settled": settled.get(name, 0),
+                                   "entries": missing.get(name, [])[:EMPTY_SLOTS_LISTED]}
                             for name, n in sorted(empty.items())}}
     try:
         state.save_doc(state.EMPTY_SLOTS, report)

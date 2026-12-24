@@ -142,11 +142,18 @@ def resume_asis_staging() -> int:
 FIRST_ALBUM_TICK_SECONDS = 60
 # The two-way playlist sync's cycle (homelab#2361).
 PLAYLIST_SYNC_SECONDS = 300
+# How far the sync's cycles run from the album tick's (homelab#3051): half a
+# cycle, so with a tick interval a multiple of the cycle's (1800 s by default)
+# no cycle starts within 150 s of a tick.  Anchored together, every tick
+# started in the same second as a cycle, and the two together took the pod's
+# memory up 1.6 to 1.7 GB, against about 1 GB for the tick alone.
+PLAYLIST_SYNC_OFFSET_SECONDS = PLAYLIST_SYNC_SECONDS // 2
 
 
-def interval_schedule(interval: int, now: datetime | None = None):
+def interval_schedule(interval: int, now: datetime | None = None, offset: int = 0):
     """An interval schedule (``music-albums``, ``music-playlist-sync``): every
-    *interval* seconds, the first a minute after *now* (homelab#2596).
+    *interval* seconds, the first a minute and *offset* seconds after *now*
+    (homelab#2596).
 
     ``serve()`` upserts the deployment at every pod start; the server then drops
     its pending scheduled runs, and an ``interval=`` schedule is anchored at that
@@ -155,7 +162,7 @@ def interval_schedule(interval: int, now: datetime | None = None):
     from prefect.schedules import Interval
 
     now = now or datetime.now(timezone.utc)
-    return Interval(interval, anchor_date=now + timedelta(seconds=FIRST_ALBUM_TICK_SECONDS))
+    return Interval(interval, anchor_date=now + timedelta(seconds=FIRST_ALBUM_TICK_SECONDS + offset))
 
 
 # Waitress's default 4 let four waiting tool calls starve /health past the
@@ -232,10 +239,12 @@ def main() -> None:
         cron=fetch_cron,
     )
     scan_deployment = scan_flow.to_deployment(name="music-scan")
+    # One start for both interval schedules, so the sync's offset from the tick is exact.
+    now = datetime.now(timezone.utc)
     # Album mode polls Spotify snapshot ids; the flow is a no-op while ALBUM_MODE=off.
     albums_deployment = albums_flow.to_deployment(
         name="music-albums",
-        schedule=interval_schedule(int(os.environ.get("ALBUM_POLL_SECONDS", "") or 1800)),
+        schedule=interval_schedule(int(os.environ.get("ALBUM_POLL_SECONDS", "") or 1800), now),
     )
     # The two-way playlist sync (homelab#2361).  Unscheduled while PLAYLIST_SYNC is off: serve()
     # replaces a deployment's schedules, so turning it off stops the cycles.  Any other value is
@@ -243,7 +252,7 @@ def main() -> None:
     sync_off = (os.environ.get("PLAYLIST_SYNC") or "off").strip().lower() == "off"
     playlist_sync_deployment = playlist_sync_flow.to_deployment(
         name="music-playlist-sync",
-        schedule=None if sync_off else interval_schedule(PLAYLIST_SYNC_SECONDS),
+        schedule=None if sync_off else interval_schedule(PLAYLIST_SYNC_SECONDS, now, PLAYLIST_SYNC_OFFSET_SECONDS),
     )
     # Run by /trigger-album-import when SABnzbd finishes an album job.
     album_import_deployment = album_import_flow.to_deployment(name="music-album-import")

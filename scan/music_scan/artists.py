@@ -16,6 +16,8 @@ no artist to differ from, so these are left out, and counted:
 - an album at least half of whose items are by two or more other artists: a
   compilation in all but name.  One other artist is listed, however few items
   the album has, since a single wrong match on a loose track looks like that.
+  Such an album is named, without its items (``[OTHERS]``): a download of many
+  albums filed whole under one looks like it too (homelab#4272).
 
 Items with no album name, and names the comparison can't read (no album artist,
 another script, Various Artists as a track's artist), are counted, not listed.
@@ -61,8 +63,21 @@ class Flagged:
 
 
 @dataclasses.dataclass
+class Mostly:
+    """One album at least half by two or more artists its own shares nothing with."""
+
+    record: str
+    label: str
+    items: int
+    others: int
+    artists: int
+    """How many artists the *others* items name."""
+
+
+@dataclasses.dataclass
 class Report:
     flagged: list[Flagged]
+    mostly: list[Mostly] = dataclasses.field(default_factory=list)
     compared: int = 0
     compilations: int = 0
     """Items on a compilation, by its tags or by its record."""
@@ -110,8 +125,12 @@ def audit(items: Iterable, records: dict[str, dict]) -> Report:
             continue
         credits = [(item, artist_credit(item), _album_credit(item, record)) for item in album]
         others = [item for item, ours, theirs in credits if different_artist(ours, theirs)]
-        if len({item.get("artist") for item in others}) > 1 and 2 * len(others) >= len(album):
+        names = {item.get("artist") for item in others}
+        if len(names) > 1 and 2 * len(others) >= len(album):
             report.mostly_others += len(album)
+            named = record or {"artist": album[0].get("albumartist"), "name": album[0].get("album")}
+            report.mostly.append(Mostly(key[0], f"{named.get('artist') or '?'} — {named.get('name') or '?'}",
+                                        len(album), len(others), len(names)))
             continue
         readable = sum(comparable_artists(ours, theirs) for _, ours, theirs in credits)
         report.compared += readable
@@ -121,13 +140,18 @@ def audit(items: Iterable, records: dict[str, dict]) -> Report:
 
 
 def log_report(report: Report) -> None:
-    """``[ALBUM]`` per album, an ``[ARTIST]`` line per item with its fix, then the counts."""
+    """``[ALBUM]`` per album, an ``[ARTIST]`` line per item with its fix, then ``[OTHERS]``
+    per album mostly by others, most artists first, then the counts."""
     albums = report.albums()
     for key, items in albums:
         logger.info("[ALBUM] %s%s: %d item(s)", items[0].album_label, f" (record {key})" if key else "", len(items))
         for f in items:
             logger.info('  [ARTIST] %d %d-%02d "%s" by "%s" (via %s): recording_candidates %d, then set_recording',
                         f.id, f.disc, f.track, f.title, f.artist, f.via or "?", f.id)
+    for m in sorted(report.mostly, key=lambda m: (-m.artists, m.label.casefold(), m.record)):
+        logger.info("[OTHERS] %s%s: %d of %d item(s) by %d other artists: a compilation, or a download of several "
+                    "albums filed as one", m.label, f" (record {m.record})" if m.record else "", m.others, m.items,
+                    m.artists)
     logger.info("%d item(s) on %d album(s) credited to an artist their album's shares nothing with, of %d compared; "
                 "left out: %d on compilations, %d on albums mostly by others; not compared: %d whose names can't be "
                 "compared, %d with no album. A guest's own track is right as it is: check before set_recording",

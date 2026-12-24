@@ -43,16 +43,18 @@ grabbed for 12 h. `SabnzbdQueueStalled` fires after 2 h with nothing downloaded.
 
 ## 4. A download doesn't import
 
-Search the album's name in the log. A job holding the same tracks in two formats logs `[FORMAT]` first:
-the best format is imported and the rest wait in `quarantine/replaced/retired/`, where `keep_quarantined`
-rescues a file until the purge. The import's event (`album_history`) says which MusicBrainz release the files are in `data.identified`
+Search the album's name in the log. A job holding other artists' albums beside the album logs `[OTHERS]`
+first (its event names the albums in `data.albums`): those files are not imported. One holding the same
+tracks in two formats logs `[FORMAT]`: the best format is imported. Either way the rest wait in
+`quarantine/replaced/retired/`, where `keep_quarantined` rescues a file until the purge. The import's event (`album_history`) says which MusicBrainz release the files are in `data.identified`
 (`null`: none close enough) and how many files beets couldn't match and imported as they are in
 `data.as_is`, then one outcome:
 
 - `[DONE]`: imported. `[RETIRE]` lines before canon's `[RETAG]` are older copies moving to
   `quarantine/replaced/`. `[LOCAL]` keeps copies the release lacks as extras.
 - `[WRONG]`: the release is blocklisted and the next tick grabs the next one, up to 3
-  releases. Then the album is `failed` and falls back to spotdl. `[INCOMPLETE]`: the copy is
+  releases. Then the album is `failed` and falls back to spotdl. A download mostly of other
+  artists' albums is one, with nothing imported (`data.others` of `data.files`). `[INCOMPLETE]`: the copy is
   kept while a more complete copy of the same edition is tried (not a repost of it: `-1`,
   `-FTP`). Once a retry lacks the same tracks, the edition lacks them: the kept copy is the
   album (`[DONE] … the edition lacks them`, its event's `why`). No action for either.
@@ -136,7 +138,9 @@ rescues a file until the purge. The import's event (`album_history`) says which 
   together, never by title alone. A track left without one logs `[NOID]` or `[NUMBER]`, shows in
   the id_linked event's `skipped`, and its playlist entry stays empty, so the fetch may download
   it again. `backfill_album_ids` runs that rung over albums already imported: it only writes
-  Spotify IDs, so it moves no file and retires or merges nothing.
+  Spotify IDs, so it moves no file and retires or merges nothing. An entry the rung leaves empty
+  because the release has no track there, or another title, version or ISRC at its slot, stays
+  empty for good: the digest's empty_slots counts it as `settled`, not as work to do.
 - **A release whose files carry no track numbers** (every item at track 0, counted in
   `library_status`' shapes as no_track): the rung has no slot to read, so no entry links. The
   import, and `backfill_album_ids` for an album already imported, look each such item up on

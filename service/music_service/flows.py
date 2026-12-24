@@ -721,16 +721,28 @@ class _TickLibrary:
     ``have``'s own read was dropped before; the next hook that asks reads
     the library again.  The tick's own writes (``have``'s links, the
     AcoustID fill) change the shared items in place and store them, so a
-    later hook sees them as a read of its own would have."""
+    later hook sees them as a read of its own would have.
 
-    def __init__(self, lib) -> None:
+    The tick reads by ranges of IDs (*batched*, ``all_items_in_batches``):
+    one query held its whole result beside the items built from it, and
+    SQLite's read lock for as long beside a scan's imports (homelab#2665).
+    On the live-sized synthetic library of music-pipeline#546 that took the
+    tick's peak from 532 to 490 MB above the process's.  The ranges are not
+    one consistent state: an item an import adds while they're read has an
+    ID past the last range and waits for the next tick, and one retired or
+    retagged meanwhile is seen as it was or as it is.  Without *batched*
+    (the hooks made on their own, for an album import) it is one query."""
+
+    def __init__(self, lib, batched: bool = False) -> None:
         self.lib = lib
+        self._batched = batched
         self._items: list | None = None
         self._built: dict[str, object] = {}
 
     def items(self) -> list:
         if self._items is None:
-            self._items = list(self.lib.all_items())
+            read = self.lib.all_items_in_batches if self._batched else self.lib.all_items
+            self._items = list(read())
         return self._items
 
     def get(self, name: str, build):
@@ -927,6 +939,11 @@ def _album_library_hooks(lib, shared: _TickLibrary | None = None):
 
         return release.one_format(folder, key)
 
+    def set_apart(folder, key: str, record: dict) -> dict | None:
+        from music_scan import release  # noqa: PLC0415
+
+        return release.set_apart(folder, key, record)
+
     def place(playlist: str, key: str, since: float, release: str | None) -> None:
         # Before tag_ids (homelab#2680): the release's items imported at track 0 take the
         # slot and recording their fingerprint names on the files' release, so the number
@@ -1013,7 +1030,7 @@ def _album_library_hooks(lib, shared: _TickLibrary | None = None):
         # save: the import's start is in the database before beets runs (homelab#2603).
         status = albums.complete(state, completion, import_inbox, claim, add_source, tag_ids, retire,
                                  identify=identify, import_rest=import_rest, save=state.save, one_format=one_format,
-                                 place=place)
+                                 set_apart=set_apart, place=place)
         if imported:
             _after_album_import()
         shared.drop()
@@ -1110,8 +1127,8 @@ def album_tick_task(settings) -> None:
     # One rate-limited MusicBrainz for the request fallback and Later's automatic requests (homelab#2535).
     musicbrainz = album_requests.musicbrainz()
     with MusicLibrary(scan.LIBRARY_DB) as lib:
-        # One read of the library for every hook (homelab#3051).
-        shared = _TickLibrary(lib)
+        # One read of the library for every hook, by ranges of IDs (homelab#3051).
+        shared = _TickLibrary(lib, batched=True)
         have, missing, complete = _album_library_hooks(lib, shared)
         albums.tick(
             playlists,
@@ -1228,7 +1245,8 @@ def _hold_for_cutover() -> Iterator[None]:
 @flow(name="music-playlist-sync", log_prints=True)
 def playlist_sync_flow() -> None:
     """One two-way playlist sync cycle (``PLAYLIST_SYNC``: ``dry-run`` reports;
-    ``navidrome`` cuts a ``twoway`` playlist over too).
+    ``navidrome`` also cuts a ``twoway`` playlist over and writes a bound
+    playlist's Navidrome side).
 
     A failed cycle is the ``error`` outcome on the Pushgateway, not a failed
     flow run: ``MusicPlaylistSyncFailing`` judges the rate, and a failed run

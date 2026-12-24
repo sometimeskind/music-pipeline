@@ -1238,6 +1238,88 @@ def test_own_release_is_the_newest_started_by_imported_at() -> None:
     assert release.own_release(_purple(999, best_copy={"release": "c@3000"}), releases) == "c@3000"
 
 
+# --- other artists' albums in a job (homelab#4272) ---
+
+LOVE_SONGS = {"name": "69 Love Songs", "artist": "The Magnetic Fields",
+              "playlists": {"later": [["Reno Dakota", "The Magnetic Fields"]]}}
+
+
+def _run_set_apart(tmp_path: Path, record: dict, albums: list[tuple]) -> tuple[dict | None, int, list[str]]:
+    """:func:`release.set_apart` on a job of *albums*, each ``(files, album, artist[, album artist])``
+    (an album of None: untagged files): its finding, the count left, and what went to retired/."""
+    job, replaced = tmp_path / "job", tmp_path / "replaced"
+    tags = {}
+    for i, (n, album, artist, *albumartist) in enumerate(albums):
+        for track in range(1, n + 1):
+            f = job / str(i) / f"{i}-{track:02d}.mp3"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.touch()
+            tags[f] = release._Tags(album=album, artist=artist, title=f"Song {track}",
+                                    albumartist=albumartist[0] if albumartist else artist)
+    found = release.set_apart(job, "3990", record, replaced, read=tags.get)
+    retired = replaced / release.RETIRED
+    return found, len(release.audio_files(job)), sorted(p.name for p in retired.iterdir()) if retired.exists() else []
+
+
+def test_set_apart_takes_other_artists_albums_out(tmp_path: Path) -> None:
+    found, left, retired = _run_set_apart(tmp_path, LOVE_SONGS, [
+        (5, "69 Love Songs", "The Magnetic Fields"), (2, "Le Tigre", "Le Tigre"),
+        (1, "Pulp Fiction", "Dick Dale", "Various Artists")])
+    assert found == {"files": 8, "others": 3, "refused": False,
+                     "albums": ["Le Tigre — Le Tigre", "Various Artists — Pulp Fiction"]}
+    assert left == 5
+    # Under retired/ and not a bare number, as a dropped format's files.
+    assert retired == ["album3990-1-01.mp3", "album3990-1-02.mp3", "album3990-2-01.mp3"]
+
+
+@pytest.mark.parametrize("own, refused", [(3, False), (2, True)])
+def test_set_apart_refuses_a_job_mostly_of_other_albums_and_moves_nothing(tmp_path: Path, own, refused) -> None:
+    """Most is more than half: at half the album's own files are still imported."""
+    found, left, retired = _run_set_apart(tmp_path, LOVE_SONGS, [
+        (own, "69 Love Songs", "The Magnetic Fields"), (2, "Le Tigre", "Le Tigre"), (1, "Play", "Moby")])
+    assert found["refused"] is refused
+    assert (left, len(retired)) == ((5, 0) if refused else (3, 3))
+
+
+@pytest.mark.parametrize("record, albums", [
+    # One album, many artists, whatever the tags call it or its artist.
+    ({"name": "Pulp Fiction", "artist": "Various Artists"},
+     [(1, "Tarantino's Finest", a, "Various Artists") for a in ("Dick Dale", "Al Green", "Urge Overkill")]),
+    ({"name": "Garden State", "artist": "Zach Braff"},
+     [(1, "Music From Garden State", a, "Various Artists") for a in ("Coldplay", "The Shins", "Zero 7")]),
+    # Its discs named apart are still one album.
+    ({"name": "Global Underground", "artist": "Nick Warren"},
+     [(3, "GU 008 CD1", "Orbital", "Various"), (3, "GU 008 CD2", "Leftfield", "Various")]),
+    # A Various Artists record has no artist to differ from, whatever its files name.
+    ({"name": "Pulp Fiction", "artist": "Various Artists"},
+     [(1, "Surfers' Choice", "Dick Dale"), (1, "Let's Stay Together", "Al Green")]),
+    # The tracklist names the artists: files tagged with the albums they first came out on.
+    ({"name": "Garden State", "artist": "Zach Braff",
+      "playlists": {"later": [["Don't Panic", "Coldplay"], ["New Slang", "The Shins"]]}},
+     [(1, "Parachutes", "Coldplay"), (1, "Oh, Inverted World", "The Shins")]),
+    # A guest's track on the album, in an edition of it; and the artist's other album.
+    (LOVE_SONGS, [(3, "69 Love Songs", "The Magnetic Fields"), (1, "69 Love Songs (Remastered)", "Dudley Klute"),
+                  (2, "Holiday", "Magnetic Fields")]),
+    # Nothing to read, or in another script: nothing says it is another's.
+    (LOVE_SONGS, [(3, "69 Love Songs", "The Magnetic Fields"), (3, None, None), (3, "Группа крови", "Кино"),
+                  (3, "Holiday", None)]),
+    ({"name": "Группа крови", "artist": "Кино"}, [(3, "Gruppa Krovi", "Kino"), (3, "Play", "Moby")]),
+], ids=["compilation", "compilation by a person", "discs", "various artists record", "tracklist", "guest",
+        "unreadable files", "unreadable record"])
+def test_set_apart_leaves_what_may_be_the_albums(tmp_path: Path, record, albums) -> None:
+    found, left, retired = _run_set_apart(tmp_path, record, albums)
+    assert found is None and retired == []
+    assert left == sum(a[0] for a in albums)
+
+
+def test_set_apart_keeps_an_unreadable_file(tmp_path: Path) -> None:
+    """The real tag read on files that are no audio: nothing is known, so nothing goes."""
+    job = tmp_path / "job"
+    _files(job, [{"name": "01.mp3"}, {"name": "02.mp3"}])
+    assert release.set_apart(job, "3990", LOVE_SONGS, tmp_path / "replaced") is None
+    assert len(release.audio_files(job)) == 2
+
+
 # --- one format per job (homelab#2671) ---
 
 # Album 1748's nine tracks, with the library's lengths, MP3 second (the FLAC's through its

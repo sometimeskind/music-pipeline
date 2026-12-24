@@ -88,8 +88,8 @@ a minute.
 ## Workstation-only operations
 
 These stay on the workstation by design: most delete or rewrite for good, so they are not tools. Name the command and the reason,
-and let the operator run it. In the CLAUDE.md admin form, it is:
-`KUBECONFIG=~/.kube/admin.yaml kubectl -n music exec deploy/music-pipeline -- <command>`.
+and let the operator run it on the workstation, whose default kubeconfig is the admin one:
+`kubectl -n music exec deploy/music-pipeline -- <command>`.
 
 | Command | What it does |
 |---------|--------------|

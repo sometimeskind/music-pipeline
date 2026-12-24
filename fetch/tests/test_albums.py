@@ -842,7 +842,7 @@ def _job_files(folder: Path) -> list[str]:
     return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file())
 
 
-def complete_seen(state, roots, import_inbox=None, one_format=None):
+def complete_seen(state, roots, import_inbox=None, one_format=None, set_apart=None):
     """Run complete() on the roots' job; returns its status and the job's files
     as identify and as the import saw them."""
     complete_root, inbox, quarantine = roots
@@ -858,10 +858,69 @@ def complete_seen(state, roots, import_inbox=None, one_format=None):
     status = albums.complete(
         state, albums.Completion("nzo1", True, "album/Artist-Album-FLAC"), import_inbox or default_import,
         claim=_claim_all, add_source=lambda *a: None, retire=_no_retire, tag_ids=lambda *a: None,
-        identify=identify, one_format=one_format, complete_root=complete_root, inbox_root=inbox,
-        quarantine_root=quarantine,
+        identify=identify, one_format=one_format, set_apart=set_apart, complete_root=complete_root,
+        inbox_root=inbox, quarantine_root=quarantine,
     )
     return status, identified, imported
+
+
+def test_complete_takes_other_albums_files_out_before_anything_reads_the_job(roots, caplog, recorded) -> None:
+    """homelab#4272: the format choice, identify and beets see only the album's files."""
+    complete_root, _, _ = roots
+    (complete_root / "album" / "Artist-Album-FLAC" / "other.mp3").write_bytes(b"y")
+    calls = []
+
+    def set_apart(folder: Path, key: str, record: dict) -> dict:
+        calls.append(("apart", _job_files(folder), key, record["name"]))
+        (folder / "other.mp3").unlink()
+        return {"files": 2, "others": 1, "albums": ["Moby — Play"], "refused": False}
+
+    with caplog.at_level("INFO", logger="music_fetch.albums"):
+        status, identified, imported = complete_seen(
+            grabbed_state(), roots, set_apart=set_apart,
+            one_format=lambda folder, key: calls.append(("format", _job_files(folder))))
+    assert status == albums.IMPORTED
+    assert calls == [("apart", ["01.flac", "other.mp3"], "a0", "Album"), ("format", ["01.flac"])]
+    assert identified == imported == ["01.flac"]
+    message = ("[OTHERS] Artist — Album: 1 of Artist-Album-FLAC's 2 file(s) are other artists' albums (Moby — Play); "
+               "not imported → quarantine/replaced/retired/")
+    assert message in caplog.text
+    [event] = [e for e in recorded if e[0] == "others_dropped"]
+    assert event[1] == message
+    assert event[2]["data"] == {"album": "Artist — Album", "key": "a0", "origin": "album", "files": 2, "others": 1,
+                                "albums": ["Moby — Play"], "release": "Artist-Album-FLAC"}
+
+
+def test_complete_refuses_a_job_mostly_of_other_albums_unread(roots, caplog, recorded) -> None:
+    """homelab#4272: blocklisted as another album, although every wanted title may be in it;
+    neither identify nor beets sees it."""
+    pack = {"files": 391, "others": 322, "albums": [f"Artist {n} — Album" for n in range(1, 8)], "refused": True}
+    state = grabbed_state()
+    with caplog.at_level("INFO", logger="music_fetch.albums"):
+        status, identified, imported = complete_seen(state, roots, set_apart=lambda *a: pack)
+    record = state.albums["a0"]
+    assert status == record["status"] == albums.WANTED
+    assert identified == imported == []
+    assert record["blocklist"] == ["r1"] and record["attempts"] == 1
+    assert not any(f in record for f in albums.IMPORT_FIELDS)
+    reason = "another album: 322 of its 391 file(s) are other artists' albums"
+    assert f"[WRONG] Artist — Album: Artist-Album-FLAC is {reason} (Artist 1 — Album; " in caplog.text
+    assert "Artist 5 — Album and 2 more)" in caplog.text
+    [wrong] = [e for e in recorded if e[0] == "import_wrong"]
+    assert {k: wrong[2]["data"][k] for k in ("files", "others", "albums")} == {
+        "files": 391, "others": 322, "albums": pack["albums"]}
+    [failure] = [e for e in recorded if e[0] == "failure"]
+    assert failure[2]["data"]["reason"] == reason
+    assert not [e for e in recorded if e[0] == "others_dropped"]
+
+
+def test_complete_imports_the_job_as_it_is_when_looking_for_other_albums_fails(roots, caplog) -> None:
+    def broken(folder: Path, key: str, record: dict) -> dict:
+        raise OSError("disk")
+
+    status, _, imported = complete_seen(grabbed_state(), roots, set_apart=broken)
+    assert status == albums.IMPORTED and imported == ["01.flac"]
+    assert "[OTHERS] Artist — Album: looking for other albums' files in Artist-Album-FLAC failed" in caplog.text
 
 
 def test_complete_drops_a_byte_identical_copy_before_identify_and_import(roots, caplog) -> None:

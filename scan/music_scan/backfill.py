@@ -75,6 +75,7 @@ from music_scan.identity import (
     BY_ISRC,
     BY_WORDS,
     NO_ITEM,
+    SETTLED,
     ItemIndex,
     PlaylistTrack,
     add_isrcs,
@@ -397,6 +398,30 @@ def plan_album_ids(items: list, records: dict[str, dict],
                 else:
                     plan.skips.append(AlbumSkip(key, playlist, track, why or {"why": NO_ITEM}))
     return plan
+
+
+def settled_entries(items: list, records: dict[str, dict]) -> frozenset[str]:
+    """The Spotify IDs of the imported albums' entries left empty for good
+    (homelab#2703): :func:`plan_album_ids`' skips whose reason is
+    :data:`~music_scan.identity.SETTLED`, read with no MusicBrainz lookup, so
+    ISRCs that disagree are another recording as the import found them (a
+    recording that lists both ISRCs linked the entry there, or links it at the
+    next ``--albums`` apply).  "No item" is not settled while the record's
+    release has an item at track 0: its fingerprint may yet place it at the
+    entry's slot (:mod:`music_scan.unnumbered`).  An ID that any record would
+    still link, or leaves empty for another reason, is not settled either."""
+    from music_scan.release import EXTRA  # noqa: PLC0415
+
+    plan = plan_album_ids(items, records, lambda _: None)
+    unplaced = {str(i.get("album_record")) for i in items
+                if i.get("album_record") and i.get("via") == "usenet" and not i.get(EXTRA) and not i.track}
+
+    def settles(skip: AlbumSkip) -> bool:
+        return skip.why["why"] in SETTLED and not (skip.why["why"] == NO_ITEM and skip.key in unplaced)
+
+    settled = {s.track.song_id for s in plan.skips if settles(s)}
+    still_open = {k.track.song_id for k in plan.links} | {s.track.song_id for s in plan.skips if not settles(s)}
+    return frozenset(settled - still_open)
 
 
 def report_albums(plan: AlbumPlan) -> None:

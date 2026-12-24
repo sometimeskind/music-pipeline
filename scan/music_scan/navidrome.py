@@ -248,8 +248,9 @@ def playlist_tracks(url: str, headers: dict[str, str], playlist_id: str, page: i
 
 
 # The write side of the two-way sync (homelab#2361, phase 4), read against Navidrome
-# 0.65.0's source (and 0.64.2's where it differs: :func:`remove_tracks`).  Nothing calls
-# these yet: phase 4's cutover (create) and mixed-mode writes (add, remove) will.
+# 0.65.0's source (and 0.64.2's where it differs: :func:`remove_tracks`).  Phase 4's
+# cutover creates (:mod:`music_scan.playlist_cutover`), and its mixed-mode cycle adds and
+# removes (:func:`music_scan.playlist_sync_cycle.apply`).
 
 # Songs a path lookup reads: its filter is a prefix match, so a few more than one.
 SONG_MATCHES = 50

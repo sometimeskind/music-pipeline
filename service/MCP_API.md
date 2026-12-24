@@ -135,6 +135,8 @@ A track the import's duplicate check imports beside a library item is `import_al
 
 A job that held the same tracks in several formats, of which only the best was imported, is `format_dropped` on the album (homelab#2671): `data.kept`, `data.dropped` (each a format and its mean bitrate), `data.tracks` and `data.release`. An uncertain job imports every file and records no event, only a `[FORMAT]` log line.
 
+A job that held other artists' albums beside the album is `others_dropped` on the album (homelab#4272): `data.others` of its `data.files` audio files were not imported, `data.albums` names the albums their tags give, and `data.release` the job. When they are most of the job the release is refused instead: an `import_wrong` with the same three fields and no `data.found`.
+
 When the event store can't be read (unset, or the database is down): `503 {"status": "unavailable", "error": "…"}`.
 
 ### `GET /mcp-api/album_history?query=Q[&since=T][&offset=N]` (`album_history`)
@@ -174,14 +176,14 @@ What happened since `since` (default: 24 hours ago), and the library issues stan
             "stuck": {"failed": {…}, "missing": {…}, "grabbed": {…}, "fallback": {…}},
             "only_copies": {"total": 2, "listed": ["replaced/3-three.m4a"]},
             "path_clashes": {"total": 1, "listed": [{"id": 10001, "path": "…", "album": "…"}]},
-            "empty_slots": {"at": "2026-10-29T03:40:00+00:00", "playlists": {"chill": {"total": 1, "entries": ["Someone — Absent"]}}},
+            "empty_slots": {"at": "2026-10-29T03:40:00+00:00", "playlists": {"chill": {"total": 1, "settled": 3, "entries": ["Someone — Absent"]}}},
             "rejects": {"total": 1, "listed": ["rejected/chill/two.m4a"]}},
  "requests": {"missing": {"total": 0, "listed": []}, "failed": {"total": 0, "listed": []}, "fallback": {"total": 0, "listed": []}}}
 ```
 
 - `history.events` holds each kind's latest 25 in the window, oldest first; `counts` every kind's total. A `merge`, `moved`, `local`, `recording_replaced`, `recording_set` or `recording_filled` event also carries its `item_id` and `data`, which the digest judges: a merge or a move between unrelated recordings or albums, an extra left to `music-audit-dupes`, a guessed recording ID `music-mb-fingerprint --recheck` replaced (`data.old`, `data.new`, `data.score`, homelab#2543), one set by hand, or one the album tick filled on a request's item from AcoustID (`data.key`, `data.new`, `data.score`, `data.track`, homelab#2589). An `album_merged` event carries its `data` too (`data.absorbed`: each absorbed record's `key`, `album` and `spotify_album_ids`), so the digest can tell canon's moves after an edition merge from a likely problem (homelab#2607). With the event store unavailable, `history` is `{"error": "…"}` and the rest still answers.
 - `issues.stuck`: `failed` and `missing` albums (a feed's, which never fall back), grabs SABnzbd hasn't finished in 12 hours, and fallbacks spotdl hasn't filled in 14.
-- `issues.mixed` is the last album tick's; `only_copies` are the files in `quarantine/replaced/` holding a recording the library doesn't; `path_clashes` the items canon tagged in place (`canon_clash`); `empty_slots` the last scan's (the `empty-slots` document), playlists with none left out; `rejects` the rejected downloads still in `quarantine/rejected/` (the album request fallback's; the length guard that also filed playlist downloads there was dropped, homelab#2579).
+- `issues.mixed` is the last album tick's; `only_copies` are the files in `quarantine/replaced/` holding a recording the library doesn't; `path_clashes` the items canon tagged in place (`canon_clash`); `empty_slots` the last scan's (the `empty-slots` document), playlists with none left out: `total` and `entries` leave out an imported album's entries left empty for good (no item at the slot, another title, version or ISRC there, homelab#2703), which `settled` counts, so a playlist whose empty entries are all settled is left out too; `rejects` the rejected downloads still in `quarantine/rejected/` (the album request fallback's; the length guard that also filed playlist downloads there was dropped, homelab#2579).
 - `requests` (homelab#2478) are the album requests whose album ended `missing` or `failed`, or is in `fallback` with tracks left, each as `list_requests` shows it (`fallback_rejected` and `acoustid_unknown_only` included). With the database down all three are empty and an `error` says so.
 
 ## Overrides (any tier, homelab#2484)

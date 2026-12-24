@@ -70,13 +70,17 @@ def _tick_over(lib, tick):
 
 
 def test_every_hook_of_a_tick_shares_one_read_of_the_library():
+    """By ranges of IDs (``all_items_in_batches``), not one query: the one query
+    held its whole result beside the items it built, and SQLite's read lock
+    beside a scan's imports (homelab#2665)."""
     lib = MagicMock()
-    lib.all_items.return_value = []
+    lib.all_items_in_batches.return_value = []
     calls: list = []
     with _tick_over(lib, _every_hook(calls)) as run:
         run()
     assert len(calls) == 1
-    lib.all_items.assert_called_once_with()
+    lib.all_items_in_batches.assert_called_once_with()
+    lib.all_items.assert_not_called()
 
 
 def test_an_import_in_the_tick_drops_the_read_and_the_next_hook_reads_again():
@@ -84,15 +88,15 @@ def test_an_import_in_the_tick_drops_the_read_and_the_next_hook_reads_again():
     import music_fetch.albums as albums
 
     lib = MagicMock()
-    lib.all_items.return_value = []
+    lib.all_items_in_batches.return_value = []
     reads: list = []
 
     def after(complete, have):
-        reads.append(lib.all_items.call_count)
+        reads.append(lib.all_items_in_batches.call_count)
         with patch.object(albums, "complete", return_value=None):
             complete(albums.State(), albums.Completion(nzo_id="n", ok=True, path="x"))
         have("1", REQUEST)
-        reads.append(lib.all_items.call_count)
+        reads.append(lib.all_items_in_batches.call_count)
 
     with _tick_over(lib, _every_hook([], after)) as run:
         run()

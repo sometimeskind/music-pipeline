@@ -845,6 +845,51 @@ def test_tag_album_ids_a_position_alone_does_not_link() -> None:
     assert item.data["spotify_ids"] == ""
 
 
+def test_tag_album_ids_a_close_spelling_at_the_slot_links() -> None:
+    """homelab#2703: a release tag spelling the entry's title apart (a dropped space, a typo in a
+    long title) at the entry's own slot is that track, by different_song's measure."""
+    southtown = _usenet("Southtown Girls", 3)
+    assert _tag([southtown], [["South Town Girls", "Artist", "sid", None, 1, 3]], tracks_count=12) == 1
+    assert southtown.data["spotify_ids"] == "sid"
+    typo = _usenet("To the Workers of the Rock River Valley Region", 5)
+    assert _tag([typo], [["To the Workers of the Rockford River Valley Region", "Artist", "sid2", None, 1, 5]],
+                tracks_count=12) == 1
+
+
+def test_tag_album_ids_a_title_carrying_the_release_artist_and_number_links() -> None:
+    """homelab#2703: a release tag that prefixes the title with the artist and the track number."""
+    hot = _usenet("Le Tigre-02-hot topic", 2, artist="Le Tigre")
+    assert _tag([hot], [["Hot Topic", "Le Tigre", "sid", None, 1, 2]], tracks_count=14) == 1
+    assert hot.data["spotify_ids"] == "sid"
+    spaced = _usenet("Artist - 07 - Deceptacon", 7)  # the album artist, spaced dashes
+    assert _tag([spaced], [["Deceptacon", "Le Tigre", "sid7", None, 1, 7]], tracks_count=14) == 1
+
+
+def test_tag_album_ids_a_loosened_title_still_needs_its_own_slot_artist_and_part() -> None:
+    """The loosening reads only the entry's slot: another number, another artist, or another part
+    of a numbered title stays another song."""
+    other_number = _usenet("Le Tigre-05-hot topic", 2, artist="Le Tigre")
+    assert _tag([other_number], [["Hot Topic", "Le Tigre", "sid", None, 1, 2]], tracks_count=14) == 0
+    other_artist = _usenet("Someone-02-hot topic", 2, artist="Le Tigre")
+    assert _tag([other_artist], [["Hot Topic", "Le Tigre", "sid", None, 1, 2]], tracks_count=14) == 0
+    part = _usenet("Suite Part 2", 4)
+    assert _tag([part], [["Suite Part 1", "Artist", "sid", None, 1, 4]], tracks_count=14) == 0
+    elsewhere = _usenet("Southtown Girls", 4)
+    assert _tag([elsewhere], [["South Town Girls", "Artist", "sid", None, 1, 3]], tracks_count=12) == 0
+    assert other_number.data["spotify_ids"] == other_artist.data["spotify_ids"] == part.data["spotify_ids"] == ""
+
+
+def test_tag_album_ids_the_exact_title_at_a_slot_wins_over_a_close_one() -> None:
+    exact, close = _usenet("Southtown Girls", 3, id=1), _usenet("South Town Girl", 3, id=2)
+    assert _tag([close, exact], [["Southtown Girls", "Artist", "sid", None, 1, 3]], tracks_count=20) == 1
+    assert (exact.data["spotify_ids"], close.data["spotify_ids"]) == ("sid", "")
+
+
+def test_tag_album_ids_a_close_spelling_is_still_vetoed_by_disagreeing_isrcs() -> None:
+    item = _usenet("Southtown Girls", 3, isrc="USMBQ0000001")
+    assert _tag([item], [["South Town Girls", "Artist", "sid", "GBSQQ0000001", 1, 3]], tracks_count=12) == 0
+
+
 def test_tag_album_ids_huntin_wabbitz_stays_empty_as_nothing_says_which_version_the_file_is(monkeypatch, caplog) -> None:
     """Clean and explicit: one AcoustID track, one length, and this release's items hold ISRCs
     of both, so the disagreement can't be read either way and the entry stays empty."""

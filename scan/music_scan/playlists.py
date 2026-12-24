@@ -197,8 +197,10 @@ def album_paths(songs: list[dict], source: ItemIndex, library: ItemIndex,
     return paths, all_slots, len(groups)
 
 
-def empty_slots(slots: list[Slot]) -> int:
-    return sum(1 for s in slots if s.item is None)
+def empty_slots(slots: list[Slot], settled: frozenset[str] = frozenset()) -> int:
+    """The entries no library item holds, less those *settled* (Spotify IDs of
+    entries left empty for good, homelab#2703)."""
+    return sum(1 for s in slots if s.item is None and s.entry.song_id not in settled)
 
 
 def log_slots(name: str, slots: list[Slot]) -> None:

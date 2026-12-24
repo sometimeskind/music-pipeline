@@ -2,6 +2,10 @@
 # Build context: repo root
 FROM python:3.13-slim AS prod
 
+# The base image's pip bundles an msgpack and a urllib3 with HIGH CVEs (sometimeskind/homelab#3153).
+# Drop this once python:3.13-slim ships pip 26.3.1 or later.
+RUN pip install --no-cache-dir --upgrade pip==26.3.1
+
 # System deps: all of fetch (ffmpeg) + scan (ffmpeg, chromaprint) + rclone
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

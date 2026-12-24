@@ -6,7 +6,7 @@
 set -eu
 net="music-test-$$"
 docker network create "$net" >/dev/null
-trap 'docker rm -f "$net-pg" >/dev/null 2>&1; docker network rm "$net" >/dev/null 2>&1' EXIT
+trap 'docker rm -f -v "$net-pg" >/dev/null 2>&1; docker network rm "$net" >/dev/null 2>&1' EXIT
 docker run -d --rm --name "$net-pg" --network "$net" -e POSTGRES_PASSWORD=test \
     postgres:17.11@sha256:31ba9c94a03ada9988f2bb493a22a75eef3a185884533e5cdbcd498ea835b08f >/dev/null
 until docker exec "$net-pg" pg_isready -q -h 127.0.0.1 -U postgres; do sleep 1; done

@@ -3,6 +3,10 @@
 # Postgres, so it ships none of the pipeline's tools or credentials.
 FROM python:3.13-slim AS prod
 
+# The base image's pip bundles an msgpack and a urllib3 with HIGH CVEs (sometimeskind/homelab#3153).
+# Drop this once python:3.13-slim ships pip 26.3.1 or later.
+RUN pip install --no-cache-dir --upgrade pip==26.3.1
+
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/requirements.txt
 

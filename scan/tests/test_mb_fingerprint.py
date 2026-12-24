@@ -841,6 +841,14 @@ def test_a_usenet_items_title_naming_another_version_or_song_is_replaced(title, 
     assert mbf.refreshed(FakeItem(1, title, via="usenet"), recording)["title"] == (title, after)
 
 
+@pytest.mark.parametrize("title", ["", " \t"])
+def test_a_usenet_item_with_a_blank_title_takes_the_recordings(title):
+    """homelab#4246: untagged files import with no title of their own to keep.  A title in another
+    script is not blank, though it has no comparable words either: it stays (ロマンス, above)."""
+    recording = {"title": "Purple Rain", "disambiguation": ""}
+    assert mbf.refreshed(FakeItem(1, title, via="usenet"), recording) == {"title": (title, "Purple Rain")}
+
+
 def test_a_failed_or_empty_lookup_refreshes_nothing(caplog):
     item = FakeItem(6994, "Oh! Sweet Nuthin’ (5.1 mix)", trackdisambig="5.1 mix")
     assert mbf._refresh(item, STEREO, _recordings(fails={STEREO})) is None
