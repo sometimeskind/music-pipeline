@@ -6,7 +6,11 @@ updates:
       interval: weekly
 
   - package-ecosystem: docker
-    directory: /
+    # The Dockerfiles CI builds (service.yml). There is none in /, and a run on a directory
+    # without one fails.
+    directories:
+      - /service
+      - /mcp
     schedule:
       interval: weekly
     ignore:
