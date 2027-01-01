@@ -48,8 +48,9 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install ffmpeg
-        # The length guard's tests generate audio fixtures with ffmpeg (#165).
+      - name: Install ffmpeg and fpcalc
+        # The length guard's tests generate audio fixtures with ffmpeg (#165), and the
+        # fingerprint tests run real beets with fpcalc (#517, homelab#4891).
         # A mirror trickling at ~40 KB/s once used the job's whole 10 minutes, so the tests
         # showed as cancelled (homelab#2673). apt retries and times out stalled fetches, the
         # update + install gets one more go, and the step has its own limit, so a mirror
@@ -60,22 +61,24 @@ jobs:
           apt_opts=(-q -o Acquire::Retries=3 -o Acquire::http::Timeout=30)
           for attempt in 1 2; do
             if sudo apt-get "${apt_opts[@]}" update &&
-              sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends ffmpeg; then
+              sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends ffmpeg libchromaprint-tools; then
               break
             fi
             if [ "$attempt" = 2 ]; then exit 1; fi
             echo "::warning::apt update/install failed (attempt $attempt), retrying once"
           done
 
-      - name: Check ffmpeg
-        # scan/tests/conftest.py skips the ffmpeg tests when ffmpeg or ffprobe is missing,
-        # so fail loudly here instead. Captured, not piped to head: the default shell has
+      - name: Check ffmpeg and fpcalc
+        # The scan tests that need ffmpeg, ffprobe or fpcalc skip when it is missing, so
+        # fail loudly here instead. Captured, not piped to head: the default shell has
         # no pipefail, so `ffmpeg -version | head` would pass with ffmpeg missing.
         run: |
           ff=$(ffmpeg -version)
           fp=$(ffprobe -version)
+          fc=$(fpcalc -version)
           echo "${ff%%$'\n'*}"
           echo "${fp%%$'\n'*}"
+          echo "${fc%%$'\n'*}"
 
       - name: Install dependencies
         run: |
