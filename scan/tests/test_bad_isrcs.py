@@ -163,7 +163,7 @@ def test_run_takes_the_pipeline_lock_only_to_apply(monkeypatch) -> None:
 
 needs_tools = pytest.mark.skipif(
     not (shutil.which("ffmpeg") and shutil.which("fpcalc") and shutil.which("beet")),
-    reason="ffmpeg, fpcalc or beet not installed (the bare CI runner has no fpcalc); the dev image has all three",
+    reason="ffmpeg, fpcalc or beet not installed; CI and the dev image have all three",
 )
 
 

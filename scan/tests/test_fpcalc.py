@@ -25,7 +25,7 @@ from music_scan import music_pipeline, process, scan
 
 needs_tools = pytest.mark.skipif(
     not (shutil.which("ffmpeg") and shutil.which("fpcalc") and shutil.which("beet")),
-    reason="ffmpeg, fpcalc or beet not installed (the bare CI runner has no fpcalc); the dev image has all three",
+    reason="ffmpeg, fpcalc or beet not installed; CI and the dev image have all three",
 )
 
 # A 3.0 layout: three channels, so audioread's 8192-byte blocks (4096 samples) never hold whole frames.
